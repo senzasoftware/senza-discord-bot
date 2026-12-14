@@ -1,7 +1,9 @@
-﻿// DatabaseService.cs
+// DatabaseService.cs
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using NiceTryBot.Models;
 
@@ -49,8 +51,24 @@ namespace NiceTryBot.Services
                     ClosedAtUtc TEXT NULL
                 );");
 
-            try { _context.Database.ExecuteSqlRaw("ALTER TABLE Keys ADD COLUMN ClaimedByDiscordId INTEGER NOT NULL DEFAULT 0;"); } catch { }
-            try { _context.Database.ExecuteSqlRaw("ALTER TABLE Keys ADD COLUMN ActivatedAtUtc TEXT NULL;"); } catch { }
+            string[] alterStatements =
+            {
+                "ALTER TABLE Keys ADD COLUMN ClaimedByDiscordId INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE Keys ADD COLUMN ActivatedAtUtc TEXT NULL;",
+                "ALTER TABLE Keys ADD COLUMN CreatedByDiscordId INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE Keys ADD COLUMN CreatedByName TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE Keys ADD COLUMN ClaimedByUsername TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE Keys ADD COLUMN ClaimedByGlobalName TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE Keys ADD COLUMN ClaimedByAvatarUrl TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE Keys ADD COLUMN Notes TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE Keys ADD COLUMN BannedAtUtc TEXT NULL;",
+                "ALTER TABLE Keys ADD COLUMN LastVerifiedAtUtc TEXT NULL;"
+            };
+
+            foreach (var sql in alterStatements)
+            {
+                try { _context.Database.ExecuteSqlRaw(sql); } catch { }
+            }
         }
 
         public void AddKey(Key key)
@@ -120,6 +138,22 @@ namespace NiceTryBot.Services
             {
                 _context.Vouches.Add(record);
                 _context.SaveChanges();
+            }
+        }
+
+        public List<VouchRecord> GetAllVouches()
+        {
+            lock (_dbLock)
+            {
+                return _context.Vouches.OrderByDescending(v => v.Id).ToList();
+            }
+        }
+
+        public List<TicketRecord> GetAllTickets()
+        {
+            lock (_dbLock)
+            {
+                return _context.Tickets.OrderByDescending(t => t.Id).ToList();
             }
         }
 
@@ -198,6 +232,133 @@ namespace NiceTryBot.Services
             {
                 _context.Tickets.Update(ticket);
                 _context.SaveChanges();
+            }
+        }
+
+        public (int imported, int skipped) ImportKeysFromSqliteBytes(byte[] dbBytes)
+        {
+            if (dbBytes.Length < 100 || dbBytes.Length > 25 * 1024 * 1024)
+                throw new InvalidOperationException("Invalid SQLite file size.");
+
+            var header = System.Text.Encoding.ASCII.GetString(dbBytes, 0, 16);
+            if (!string.Equals(header, "SQLite format 3\0", StringComparison.Ordinal))
+                throw new InvalidOperationException("File is not a valid SQLite 3 database.");
+
+            var tempPath = Path.Combine(Path.GetTempPath(), $"ntb_import_{Guid.NewGuid():N}.db");
+            try
+            {
+                File.WriteAllBytes(tempPath, dbBytes);
+                var incoming = new List<Key>();
+
+                using (var src = new SqliteConnection($"Data Source={tempPath};Mode=ReadOnly"))
+                {
+                    src.Open();
+                    var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    using (var pragma = src.CreateCommand())
+                    {
+                        pragma.CommandText = "PRAGMA table_info(Keys);";
+                        using var pr = pragma.ExecuteReader();
+                        while (pr.Read())
+                        {
+                            cols.Add(pr.GetString(1));
+                        }
+                    }
+
+                    if (!cols.Contains("Code"))
+                        throw new InvalidOperationException("No Keys table found in uploaded database.");
+
+                    using var cmd = src.CreateCommand();
+                    cmd.CommandText = "SELECT * FROM Keys;";
+                    using var r = cmd.ExecuteReader();
+
+                    string GetStr(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
+                        ? Convert.ToString(r.GetValue(r.GetOrdinal(name))) ?? string.Empty
+                        : string.Empty;
+                    ulong GetUlong(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
+                        ? Convert.ToUInt64(r.GetValue(r.GetOrdinal(name)))
+                        : 0UL;
+                    bool GetBool(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
+                        && Convert.ToInt64(r.GetValue(r.GetOrdinal(name))) != 0;
+                    DateTime? GetDate(string name)
+                    {
+                        if (!cols.Contains(name) || r.IsDBNull(r.GetOrdinal(name))) return null;
+                        var val = Convert.ToString(r.GetValue(r.GetOrdinal(name)));
+                        return DateTime.TryParse(val, out var dt) ? dt : null;
+                    }
+
+                    while (r.Read())
+                    {
+                        var code = GetStr("Code").Trim();
+                        if (string.IsNullOrWhiteSpace(code)) continue;
+                        incoming.Add(new Key
+                        {
+                            Code = code,
+                            Product = GetStr("Product"),
+                            Duration = GetStr("Duration"),
+                            HWID = GetStr("HWID"),
+                            Banned = GetBool("Banned"),
+                            OwnerId = GetUlong("OwnerId"),
+                            ClaimedByDiscordId = GetUlong("ClaimedByDiscordId"),
+                            CreatedAt = GetDate("CreatedAt") ?? DateTime.UtcNow,
+                            ActivatedAtUtc = GetDate("ActivatedAtUtc"),
+                            CreatedByDiscordId = GetUlong("CreatedByDiscordId"),
+                            CreatedByName = GetStr("CreatedByName"),
+                            ClaimedByUsername = GetStr("ClaimedByUsername"),
+                            ClaimedByGlobalName = GetStr("ClaimedByGlobalName"),
+                            ClaimedByAvatarUrl = GetStr("ClaimedByAvatarUrl"),
+                            Notes = GetStr("Notes"),
+                            BannedAtUtc = GetDate("BannedAtUtc"),
+                            LastVerifiedAtUtc = GetDate("LastVerifiedAtUtc")
+                        });
+                    }
+                }
+
+                int imported = 0, skipped = 0;
+                lock (_dbLock)
+                {
+                    foreach (var k in incoming)
+                    {
+                        if (_context.Keys.Any(x => x.Code == k.Code))
+                        {
+                            skipped++;
+                            continue;
+                        }
+                        _context.Keys.Add(k);
+                        imported++;
+                    }
+                    if (imported > 0)
+                        _context.SaveChanges();
+                }
+
+                return (imported, skipped);
+            }
+            finally
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+            }
+        }
+
+        public byte[] ExportDatabaseSnapshotBytes()
+        {
+            lock (_dbLock)
+            {
+                var sourcePath = DatabaseContext.ResolveDatabasePath();
+                var tempPath = Path.Combine(Path.GetTempPath(), $"ntb_backup_{Guid.NewGuid():N}.db");
+                try
+                {
+                    using (var src = new SqliteConnection($"Data Source={sourcePath}"))
+                    using (var dst = new SqliteConnection($"Data Source={tempPath}"))
+                    {
+                        src.Open();
+                        dst.Open();
+                        src.BackupDatabase(dst);
+                    }
+                    return File.ReadAllBytes(tempPath);
+                }
+                finally
+                {
+                    try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                }
             }
         }
     }

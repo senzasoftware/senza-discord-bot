@@ -1,5 +1,7 @@
-﻿// KeyService.cs
+// KeyService.cs
 using System;
+using System.Collections.Generic;
+using System.Security.Cryptography;
 using NiceTryBot.Models;
 
 namespace NiceTryBot.Services
@@ -13,26 +15,86 @@ namespace NiceTryBot.Services
             _db = db;
         }
 
+        public static TimeSpan? GetDurationLife(string duration)
+        {
+            return duration.Trim().ToUpperInvariant() switch
+            {
+                "DAY" => TimeSpan.FromDays(1),
+                "WEEK" => TimeSpan.FromDays(7),
+                "MONTH" => TimeSpan.FromDays(30),
+                "LFT" => null,
+                _ => null
+            };
+        }
+
+        public string GenerateUniqueCode(string product, string duration)
+        {
+            bool isTempSpoofer = string.Equals(product.Trim(), "Spoofer", StringComparison.OrdinalIgnoreCase);
+            string normalizedDuration = duration.Trim();
+            while (true)
+            {
+                var digits = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
+                var candidate = isTempSpoofer
+                    ? $"temp-senza-{digits}"
+                    : $"Senza-{normalizedDuration}-{digits}";
+                if (!_db.KeyExists(candidate))
+                    return candidate;
+            }
+        }
+
         public void UpdateKey(Key key)
         {
             _db.UpdateKey(key);
         }
 
-        public Key GenerateKeyWithCode(string code, string product, string duration)
+        public Key GenerateKeyWithCode(
+            string code,
+            string product,
+            string duration,
+            ulong createdByDiscordId = 0,
+            string createdByName = "",
+            ulong assignDiscordId = 0,
+            string assignUsername = "",
+            string assignGlobalName = "",
+            string assignAvatarUrl = "",
+            string notes = "")
         {
             var key = new Key
             {
-                Code = code,
-                Product = product,
-                Duration = duration,
+                Code = code.Trim(),
+                Product = product.Trim(),
+                Duration = duration.Trim(),
                 HWID = string.Empty,
-                CreatedAt = DateTime.UtcNow
+                CreatedAt = DateTime.UtcNow,
+                CreatedByDiscordId = createdByDiscordId,
+                CreatedByName = createdByName ?? string.Empty,
+                OwnerId = assignDiscordId,
+                ClaimedByDiscordId = assignDiscordId,
+                ClaimedByUsername = assignUsername ?? string.Empty,
+                ClaimedByGlobalName = assignGlobalName ?? string.Empty,
+                ClaimedByAvatarUrl = assignAvatarUrl ?? string.Empty,
+                Notes = notes ?? string.Empty
             };
             _db.AddKey(key);
             return key;
         }
 
         public bool BanKey(string code, out ulong claimedUserId)
+            => SetKeyBanned(code, true, out claimedUserId);
+
+        public bool SetKeyBanned(string code, bool banned, out ulong claimedUserId)
+        {
+            claimedUserId = 0;
+            var key = _db.GetKey(code.Trim());
+            if (key == null) return false;
+            claimedUserId = key.ClaimedByDiscordId != 0 ? key.ClaimedByDiscordId : key.OwnerId;
+            key.Banned = banned;
+            key.BannedAtUtc = banned ? DateTime.UtcNow : null;
+            _db.UpdateKey(key);
+            return true;
+        }
+
+        public bool DeleteKey(string code, out ulong claimedUserId)
         {
             claimedUserId = 0;
             var key = _db.GetKey(code.Trim());
@@ -43,19 +105,50 @@ namespace NiceTryBot.Services
         }
 
         public Key? GetKeyInfo(string code)
-            => _db.GetKey(code);
+            => _db.GetKey(code.Trim());
 
-        public System.Collections.Generic.List<Key> GetAllKeys()
+        public List<Key> GetAllKeys()
             => _db.GetAllKeys();
 
-        public System.Collections.Generic.List<Key> GetKeysByUser(ulong discordUserId)
+        public List<Key> GetKeysByUser(ulong discordUserId)
             => _db.GetKeysByUser(discordUserId);
 
         public bool ResetHWID(string code)
         {
-            var key = _db.GetKey(code);
+            var key = _db.GetKey(code.Trim());
             if (key == null) return false;
             key.HWID = string.Empty;
+            _db.UpdateKey(key);
+            return true;
+        }
+
+        public bool ResetActivation(string code)
+        {
+            var key = _db.GetKey(code.Trim());
+            if (key == null) return false;
+            key.ActivatedAtUtc = null;
+            _db.UpdateKey(key);
+            return true;
+        }
+
+        public bool SetCustomer(string code, ulong discordId, string username, string globalName, string avatarUrl)
+        {
+            var key = _db.GetKey(code.Trim());
+            if (key == null) return false;
+            key.ClaimedByDiscordId = discordId;
+            key.OwnerId = discordId;
+            key.ClaimedByUsername = discordId == 0 ? string.Empty : (username ?? string.Empty);
+            key.ClaimedByGlobalName = discordId == 0 ? string.Empty : (globalName ?? string.Empty);
+            key.ClaimedByAvatarUrl = discordId == 0 ? string.Empty : (avatarUrl ?? string.Empty);
+            _db.UpdateKey(key);
+            return true;
+        }
+
+        public bool UpdateNotes(string code, string notes)
+        {
+            var key = _db.GetKey(code.Trim());
+            if (key == null) return false;
+            key.Notes = notes ?? string.Empty;
             _db.UpdateKey(key);
             return true;
         }
@@ -73,9 +166,9 @@ namespace NiceTryBot.Services
                 message = "Key is already Lifetime. / La key ya es Lifetime.";
                 return false;
             }
-            if (days <= 0 && hours <= 0)
+            if (days == 0 && hours == 0)
             {
-                message = "Specify days or hours > 0. / Indica días u horas > 0.";
+                message = "Specify days or hours != 0. / Indica días u horas distintos de 0.";
                 return false;
             }
 
@@ -85,7 +178,7 @@ namespace NiceTryBot.Services
             }
             key.ActivatedAtUtc = key.ActivatedAtUtc.Value.AddDays(days).AddHours(hours);
             _db.UpdateKey(key);
-            message = $"Added **{days}d {hours}h** to `{key.Code}` ✅";
+            message = $"Updated time by **{days}d {hours}h** on `{key.Code}` ✅";
             return true;
         }
 
@@ -127,14 +220,7 @@ namespace NiceTryBot.Services
                 key.ActivatedAtUtc = DateTime.UtcNow;
             }
 
-            TimeSpan? life = key.Duration.ToUpperInvariant() switch
-            {
-                "DAY" => TimeSpan.FromDays(1),
-                "WEEK" => TimeSpan.FromDays(7),
-                "MONTH" => TimeSpan.FromDays(30),
-                "LFT" => null,
-                _ => null
-            };
+            TimeSpan? life = GetDurationLife(key.Duration);
             if (life.HasValue && DateTime.UtcNow > key.ActivatedAtUtc.Value + life.Value)
             {
                 error = "Key has expired.";
@@ -144,17 +230,15 @@ namespace NiceTryBot.Services
             if (string.IsNullOrWhiteSpace(key.HWID))
             {
                 key.HWID = hwid.Trim();
-                _db.UpdateKey(key);
             }
             else if (!string.Equals(key.HWID, hwid.Trim(), StringComparison.Ordinal))
             {
                 error = "HWID mismatch (key locked to another PC).";
                 return false;
             }
-            else
-            {
-                _db.UpdateKey(key);
-            }
+
+            key.LastVerifiedAtUtc = DateTime.UtcNow;
+            _db.UpdateKey(key);
 
             outKey = key;
             return true;

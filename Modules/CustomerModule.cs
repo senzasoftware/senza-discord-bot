@@ -132,10 +132,18 @@ namespace NiceTryBot.Modules
                     await guildUser.AddRoleAsync(customerRole);
                 }
 
-                if (key.ClaimedByDiscordId == 0)
+                var avatarUrl = Context.User.GetAvatarUrl(ImageFormat.Png, 128) ?? Context.User.GetDefaultAvatarUrl();
+                var globalName = !string.IsNullOrWhiteSpace(Context.User.GlobalName)
+                    ? Context.User.GlobalName
+                    : Context.User.Username;
+
+                if (key.ClaimedByDiscordId == 0 || string.IsNullOrWhiteSpace(key.ClaimedByUsername))
                 {
                     key.ClaimedByDiscordId = Context.User.Id;
                     key.OwnerId = Context.User.Id;
+                    key.ClaimedByUsername = Context.User.Username;
+                    key.ClaimedByGlobalName = globalName;
+                    key.ClaimedByAvatarUrl = avatarUrl;
                     _keyService.UpdateKey(key);
                 }
 

@@ -71,18 +71,14 @@ namespace NiceTryBot.Modules
 
             await DeferAsync(ephemeral: true);
 
-            bool isTempSpoofer = string.Equals(product, "Spoofer", StringComparison.OrdinalIgnoreCase);
-            string keyCode = isTempSpoofer
-                ? $"temp-senza-{Random4Digits()}"
-                : $"Senza-{duration}-{Random4Digits()}";
-            while (_keyService.GetKeyInfo(keyCode) != null)
-            {
-                keyCode = isTempSpoofer
-                    ? $"temp-senza-{Random4Digits()}"
-                    : $"Senza-{duration}-{Random4Digits()}";
-            }
+            string keyCode = _keyService.GenerateUniqueCode(product, duration);
 
-            _keyService.GenerateKeyWithCode(keyCode, product, duration);
+            _keyService.GenerateKeyWithCode(
+                keyCode,
+                product,
+                duration,
+                createdByDiscordId: Context.User.Id,
+                createdByName: Context.User.Username);
 
             var embed = new EmbedBuilder()
                 .WithTitle("New Key Generated / Nueva Key Generada")
@@ -209,8 +205,8 @@ namespace NiceTryBot.Modules
             }
 
             await FollowupAsync(
-                $"✅ Key **{key.Trim()}** has been banned & deleted from the database (loader access revoked).\n" +
-                $"✅ La key **{key.Trim()}** ha sido baneada y eliminada de la base de datos (acceso al loader bloqueado).\n" +
+                $"✅ Key **{key.Trim()}** has been banned in the database (loader access revoked).\n" +
+                $"✅ La key **{key.Trim()}** ha sido baneada en la base de datos (acceso al loader bloqueado).\n" +
                 $"{roleNote}",
                 ephemeral: true
             );

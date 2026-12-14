@@ -1,4 +1,4 @@
-﻿// DatabaseContext.cs
+// DatabaseContext.cs
 using Microsoft.EntityFrameworkCore;
 using System;
 using System.IO;
@@ -11,12 +11,18 @@ namespace NiceTryBot.Models
         public DbSet<VouchRecord> Vouches { get; set; }
         public DbSet<TicketRecord> Tickets { get; set; }
 
+        public static string ResolveDatabasePath()
+        {
+            var configuredPath = Environment.GetEnvironmentVariable("DATABASE_PATH");
+            return string.IsNullOrWhiteSpace(configuredPath)
+                ? Path.GetFullPath("NiceTryBotDatabase.db")
+                : Path.GetFullPath(configuredPath);
+        }
+
         protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
         {
             var configuredPath = Environment.GetEnvironmentVariable("DATABASE_PATH");
-            var databasePath = string.IsNullOrWhiteSpace(configuredPath)
-                ? "NiceTryBotDatabase.db"
-                : Path.GetFullPath(configuredPath);
+            var databasePath = ResolveDatabasePath();
 
             if (!string.IsNullOrWhiteSpace(configuredPath))
             {

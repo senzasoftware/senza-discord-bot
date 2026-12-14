@@ -14,7 +14,7 @@ namespace NiceTryBot.Services
         public const ulong AdminRoleId = 1579627337597722776UL;
         public const ulong SupportRoleId = 1579667582938517594UL;
 
-        private static readonly ulong[] AllowedUserIds = new ulong[]
+        public static readonly ulong[] AllowedUserIds = new ulong[]
         {
             272526440824832000UL,
             1420498394329124894UL,
