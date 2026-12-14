@@ -1,6 +1,7 @@
 // KeyService.cs
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security.Cryptography;
 using NiceTryBot.Models;
 
@@ -182,10 +183,39 @@ namespace NiceTryBot.Services
             return true;
         }
 
-        public bool VerifyAndBindHwid(string code, string hwid, string? expectedProduct, out string error, out Key? outKey)
+        public bool IsIpBanned(string ip) => _db.IsIpBanned(ip);
+        public void BanIp(string ip, string reason = "") => _db.BanIp(ip, reason);
+        public void UnbanIp(string ip) => _db.UnbanIp(ip);
+        public HashSet<string> GetBannedIps() => _db.GetBannedIps();
+
+        private static void RecordIpTelemetry(Key key, string? clientIp)
+        {
+            key.LastVerifiedAtUtc = DateTime.UtcNow;
+            if (string.IsNullOrWhiteSpace(clientIp)) return;
+
+            var ip = clientIp.Trim();
+            key.LastIp = ip;
+
+            var stamp = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm");
+            var entries = (key.IpHistory ?? string.Empty)
+                .Split('|', StringSplitOptions.RemoveEmptyEntries)
+                .Select(s => s.Trim())
+                .Where(s => !s.StartsWith(ip + " ", StringComparison.OrdinalIgnoreCase) && !string.Equals(s, ip, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            entries.Insert(0, $"{ip} ({stamp})");
+            if (entries.Count > 10) entries = entries.Take(10).ToList();
+            key.IpHistory = string.Join(" | ", entries);
+        }
+
+        public bool VerifyAndBindHwid(string code, string hwid, string? expectedProduct, out string error, out Key? outKey, string? clientIp = null)
         {
             error = string.Empty;
             outKey = null;
+            if (!string.IsNullOrWhiteSpace(clientIp) && _db.IsIpBanned(clientIp))
+            {
+                error = "Access denied (IP banned).";
+                return false;
+            }
             if (string.IsNullOrWhiteSpace(code) || string.IsNullOrWhiteSpace(hwid))
             {
                 error = "Missing key or HWID.";
@@ -200,11 +230,15 @@ namespace NiceTryBot.Services
             }
             if (key.Banned)
             {
+                RecordIpTelemetry(key, clientIp);
+                _db.UpdateKey(key);
                 error = "Key is banned.";
                 return false;
             }
             if (key.ClaimedByDiscordId == 0)
             {
+                RecordIpTelemetry(key, clientIp);
+                _db.UpdateKey(key);
                 error = "Key valid, but need customer role.";
                 return false;
             }
@@ -223,6 +257,8 @@ namespace NiceTryBot.Services
             TimeSpan? life = GetDurationLife(key.Duration);
             if (life.HasValue && DateTime.UtcNow > key.ActivatedAtUtc.Value + life.Value)
             {
+                RecordIpTelemetry(key, clientIp);
+                _db.UpdateKey(key);
                 error = "Key has expired.";
                 return false;
             }
@@ -233,14 +269,48 @@ namespace NiceTryBot.Services
             }
             else if (!string.Equals(key.HWID, hwid.Trim(), StringComparison.Ordinal))
             {
+                RecordIpTelemetry(key, clientIp);
+                _db.UpdateKey(key);
                 error = "HWID mismatch (key locked to another PC).";
                 return false;
             }
 
-            key.LastVerifiedAtUtc = DateTime.UtcNow;
+            RecordIpTelemetry(key, clientIp);
             _db.UpdateKey(key);
 
             outKey = key;
+            return true;
+        }
+
+        public bool RecordHeartbeat(string code, string hwid, string? clientIp, out string error)
+        {
+            error = string.Empty;
+            if (!string.IsNullOrWhiteSpace(clientIp) && _db.IsIpBanned(clientIp))
+            {
+                error = "Access denied (IP banned).";
+                return false;
+            }
+            var key = _db.GetKey(code.Trim());
+            if (key == null || key.Banned)
+            {
+                error = "Key invalid or banned.";
+                return false;
+            }
+            if (!string.IsNullOrWhiteSpace(key.HWID) &&
+                !string.Equals(key.HWID, hwid.Trim(), StringComparison.Ordinal))
+            {
+                error = "HWID mismatch.";
+                return false;
+            }
+            TimeSpan? life = GetDurationLife(key.Duration);
+            if (life.HasValue && key.ActivatedAtUtc.HasValue && DateTime.UtcNow > key.ActivatedAtUtc.Value + life.Value)
+            {
+                error = "Key has expired.";
+                return false;
+            }
+
+            RecordIpTelemetry(key, clientIp);
+            _db.UpdateKey(key);
             return true;
         }
     }

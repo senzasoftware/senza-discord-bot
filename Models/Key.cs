@@ -25,5 +25,7 @@ namespace NiceTryBot.Models
         public string Notes { get; set; } = string.Empty;
         public DateTime? BannedAtUtc { get; set; } = null;
         public DateTime? LastVerifiedAtUtc { get; set; } = null;
+        public string LastIp { get; set; } = string.Empty;
+        public string IpHistory { get; set; } = string.Empty;
     }
 }

@@ -62,8 +62,17 @@ namespace NiceTryBot.Services
                 "ALTER TABLE Keys ADD COLUMN ClaimedByAvatarUrl TEXT NOT NULL DEFAULT '';",
                 "ALTER TABLE Keys ADD COLUMN Notes TEXT NOT NULL DEFAULT '';",
                 "ALTER TABLE Keys ADD COLUMN BannedAtUtc TEXT NULL;",
-                "ALTER TABLE Keys ADD COLUMN LastVerifiedAtUtc TEXT NULL;"
+                "ALTER TABLE Keys ADD COLUMN LastVerifiedAtUtc TEXT NULL;",
+                "ALTER TABLE Keys ADD COLUMN LastIp TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE Keys ADD COLUMN IpHistory TEXT NOT NULL DEFAULT '';"
             };
+
+            _context.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS BannedIps (
+                    Ip TEXT PRIMARY KEY,
+                    Reason TEXT NOT NULL DEFAULT '',
+                    BannedAtUtc TEXT NOT NULL
+                );");
 
             foreach (var sql in alterStatements)
             {
@@ -311,7 +320,9 @@ namespace NiceTryBot.Services
                                 ClaimedByAvatarUrl = GetStr("ClaimedByAvatarUrl"),
                                 Notes = GetStr("Notes"),
                                 BannedAtUtc = GetDate("BannedAtUtc"),
-                                LastVerifiedAtUtc = GetDate("LastVerifiedAtUtc")
+                                LastVerifiedAtUtc = GetDate("LastVerifiedAtUtc"),
+                                LastIp = GetStr("LastIp"),
+                                IpHistory = GetStr("IpHistory")
                             });
                         }
                     }
@@ -402,6 +413,85 @@ namespace NiceTryBot.Services
             {
                 try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
             }
+        }
+
+        public bool IsIpBanned(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return false;
+            var cleanIp = ip.Trim();
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(1) FROM BannedIps WHERE Ip = @ip;";
+                var p = cmd.CreateParameter();
+                p.ParameterName = "@ip";
+                p.Value = cleanIp;
+                cmd.Parameters.Add(p);
+                var count = Convert.ToInt64(cmd.ExecuteScalar() ?? 0L);
+                return count > 0;
+            }
+        }
+
+        public void BanIp(string ip, string reason = "")
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return;
+            var cleanIp = ip.Trim();
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "INSERT OR REPLACE INTO BannedIps (Ip, Reason, BannedAtUtc) VALUES (@ip, @reason, @at);";
+                void AddParam(string name, object val)
+                {
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = name;
+                    p.Value = val;
+                    cmd.Parameters.Add(p);
+                }
+                AddParam("@ip", cleanIp);
+                AddParam("@reason", reason ?? string.Empty);
+                AddParam("@at", DateTime.UtcNow.ToString("O"));
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        public void UnbanIp(string ip)
+        {
+            if (string.IsNullOrWhiteSpace(ip)) return;
+            var cleanIp = ip.Trim();
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "DELETE FROM BannedIps WHERE Ip = @ip;";
+                var p = cmd.CreateParameter();
+                p.ParameterName = "@ip";
+                p.Value = cleanIp;
+                cmd.Parameters.Add(p);
+                cmd.ExecuteNonQuery();
+            }
+        }
+
+        public HashSet<string> GetBannedIps()
+        {
+            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Ip FROM BannedIps;";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (!reader.IsDBNull(0)) result.Add(reader.GetString(0));
+                }
+            }
+            return result;
         }
 
         public byte[] ExportDatabaseSnapshotBytes()

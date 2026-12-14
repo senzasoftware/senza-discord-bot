@@ -37,14 +37,20 @@ namespace NiceTryBot
 
         public async Task RunAsync()
         {
+            var intents = GatewayIntents.Guilds
+                        | GatewayIntents.GuildMembers
+                        | GatewayIntents.GuildMessages
+                        | GatewayIntents.DirectMessages
+                        | GatewayIntents.MessageContent;
+            if (string.Equals(Environment.GetEnvironmentVariable("ENABLE_PRESENCE_INTENT"), "true", StringComparison.OrdinalIgnoreCase))
+            {
+                intents |= GatewayIntents.GuildPresences;
+            }
+
             _client = new DiscordSocketClient(new DiscordSocketConfig
             {
                 LogLevel = LogSeverity.Verbose,
-                GatewayIntents = GatewayIntents.Guilds
-                               | GatewayIntents.GuildMembers
-                               | GatewayIntents.GuildMessages
-                               | GatewayIntents.DirectMessages
-                               | GatewayIntents.MessageContent
+                GatewayIntents = intents
             });
 
             ForbiddenWordModule.Register(_client);

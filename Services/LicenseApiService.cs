@@ -300,6 +300,12 @@ namespace NiceTryBot.Services
                     return;
                 }
 
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/heartbeat")
+                {
+                    await HandleHeartbeatAsync(ctx);
+                    return;
+                }
+
                 await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"Not found\"}");
             }
             catch (Exception ex)
@@ -700,6 +706,74 @@ namespace NiceTryBot.Services
                     msg = ok ? "Notas guardadas." : "Key no encontrada.";
                     break;
                 }
+                case "ban_ip":
+                {
+                    var targetKey = _keyService.GetKeyInfo(key);
+                    var ip = root.TryGetProperty("ip", out var ipEl) ? (ipEl.GetString() ?? "").Trim() : (targetKey?.LastIp ?? "");
+                    if (string.IsNullOrWhiteSpace(ip))
+                    {
+                        msg = "No hay IP registrada en esta key.";
+                    }
+                    else
+                    {
+                        _keyService.BanIp(ip, $"Banned via panel (key {key})");
+                        ok = true;
+                        msg = $"IP {ip} baneada.";
+                    }
+                    break;
+                }
+                case "unban_ip":
+                {
+                    var targetKey = _keyService.GetKeyInfo(key);
+                    var ip = root.TryGetProperty("ip", out var ipEl) ? (ipEl.GetString() ?? "").Trim() : (targetKey?.LastIp ?? "");
+                    if (string.IsNullOrWhiteSpace(ip))
+                    {
+                        msg = "No hay IP para desbanear.";
+                    }
+                    else
+                    {
+                        _keyService.UnbanIp(ip);
+                        ok = true;
+                        msg = $"IP {ip} desbaneada.";
+                    }
+                    break;
+                }
+                case "discord_ban":
+                {
+                    var targetKey = _keyService.GetKeyInfo(key);
+                    if (targetKey == null)
+                    {
+                        msg = "Key no encontrada.";
+                        break;
+                    }
+                    var targetUid = targetKey.ClaimedByDiscordId != 0 ? targetKey.ClaimedByDiscordId : targetKey.OwnerId;
+                    if (targetUid == 0)
+                    {
+                        msg = "Esta key no tiene usuario de Discord vinculado.";
+                        break;
+                    }
+                    var reason = root.TryGetProperty("reason", out var rEl) && !string.IsNullOrWhiteSpace(rEl.GetString())
+                        ? rEl.GetString()!.Trim()
+                        : $"Banned via Senza Panel (Key {key})";
+                    int bannedGuilds = 0;
+                    foreach (var guild in _client.Guilds)
+                    {
+                        try
+                        {
+                            await guild.AddBanAsync(targetUid, 0, reason);
+                            bannedGuilds++;
+                        }
+                        catch { }
+                    }
+                    _keyService.SetKeyBanned(key, true, out _);
+                    if (!string.IsNullOrWhiteSpace(targetKey.LastIp))
+                        _keyService.BanIp(targetKey.LastIp, reason);
+                    ok = bannedGuilds > 0;
+                    msg = ok
+                        ? $"Usuario {targetUid} baneado en Discord ({bannedGuilds} servidor/es), key e IP bloqueadas."
+                        : "No se pudo banear en Discord (revisa permisos Ban Members del bot). Key bloqueada.";
+                    break;
+                }
                 default:
                     msg = "Acción desconocida.";
                     break;
@@ -718,8 +792,9 @@ namespace NiceTryBot.Services
             string key = root.TryGetProperty("key", out var kp) ? (kp.GetString() ?? "") : "";
             string hwid = root.TryGetProperty("hwid", out var hp) ? (hp.GetString() ?? "") : "";
             string? product = root.TryGetProperty("product", out var pp) ? pp.GetString() : null;
+            string? clientIp = GetClientIp(ctx);
 
-            if (_keyService.VerifyAndBindHwid(key, hwid, product, out var err, out var keyObj) && keyObj != null)
+            if (_keyService.VerifyAndBindHwid(key, hwid, product, out var err, out var keyObj, clientIp) && keyObj != null)
             {
                 string discordName = keyObj.ClaimedByGlobalName;
                 string avatarUrl = keyObj.ClaimedByAvatarUrl;
@@ -762,6 +837,51 @@ namespace NiceTryBot.Services
             }
         }
 
+        private async Task HandleHeartbeatAsync(HttpListenerContext ctx)
+        {
+            using var reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
+            var body = await reader.ReadToEndAsync();
+            using var doc = JsonDocument.Parse(body);
+            var root = doc.RootElement;
+
+            string key = root.TryGetProperty("key", out var kp) ? (kp.GetString() ?? "") : "";
+            string hwid = root.TryGetProperty("hwid", out var hp) ? (hp.GetString() ?? "") : "";
+            string? clientIp = GetClientIp(ctx);
+
+            if (_keyService.RecordHeartbeat(key, hwid, clientIp, out var err))
+            {
+                await WriteJsonAsync(ctx.Response, 200, "{\"ok\":true}");
+            }
+            else
+            {
+                await WriteJsonAsync(ctx.Response, 403, JsonSerializer.Serialize(new { ok = false, error = err }));
+            }
+        }
+
+        private static string? GetClientIp(HttpListenerContext ctx)
+        {
+            string? PickValid(string? raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw)) return null;
+                var candidate = raw.Split(',')[0].Trim();
+                if (candidate.StartsWith("[") && candidate.Contains(']'))
+                {
+                    var end = candidate.IndexOf(']');
+                    candidate = candidate.Substring(1, end - 1);
+                }
+                else if (candidate.Count(c => c == ':') == 1)
+                {
+                    candidate = candidate.Split(':')[0];
+                }
+                return IPAddress.TryParse(candidate, out var parsed) ? parsed.ToString() : null;
+            }
+
+            return PickValid(ctx.Request.Headers["CF-Connecting-IP"])
+                ?? PickValid(ctx.Request.Headers["X-Forwarded-For"])
+                ?? PickValid(ctx.Request.Headers["X-Real-IP"])
+                ?? ctx.Request.RemoteEndPoint?.Address.ToString();
+        }
+
         private async Task<string> BuildPanelPayloadAsync(PanelSession session)
         {
             var keys = _keyService.GetAllKeys();
@@ -784,8 +904,10 @@ namespace NiceTryBot.Services
             }
 
             var now = DateTime.UtcNow;
+            var bannedIps = _keyService.GetBannedIps();
+            bool presenceEnabled = string.Equals(Environment.GetEnvironmentVariable("ENABLE_PRESENCE_INTENT"), "true", StringComparison.OrdinalIgnoreCase);
             var keyItems = new List<object>(keys.Count);
-            int activeCount = 0, pendingCount = 0, unclaimedCount = 0, expiredCount = 0, bannedCount = 0, hwidCount = 0;
+            int activeCount = 0, pendingCount = 0, unclaimedCount = 0, expiredCount = 0, bannedCount = 0, hwidCount = 0, onlineCount = 0;
 
             foreach (var k in keys)
             {
@@ -844,6 +966,12 @@ namespace NiceTryBot.Services
 
                 if (!string.IsNullOrWhiteSpace(k.HWID)) hwidCount++;
 
+                bool loaderOnline = k.LastVerifiedAtUtc.HasValue && (now - k.LastVerifiedAtUtc.Value) <= TimeSpan.FromMinutes(10);
+                string discordStatus = effectiveUserId != 0 ? GetLiveDiscordStatus(effectiveUserId, presenceEnabled) : "unknown";
+                bool isDiscordOnline = discordStatus is "Online" or "Idle" or "DoNotDisturb" or "AFK";
+                if (loaderOnline || isDiscordOnline) onlineCount++;
+                bool ipBanned = !string.IsNullOrWhiteSpace(k.LastIp) && bannedIps.Contains(k.LastIp);
+
                 object? discordUserObj = null;
                 if (effectiveUserId != 0)
                 {
@@ -877,7 +1005,8 @@ namespace NiceTryBot.Services
                         ticketCount = uTickets?.Count ?? 0,
                         openTicketCount = uTickets?.Count(t => t.IsOpen) ?? 0,
                         vouchCount = uVouches?.Count ?? 0,
-                        avgStars = (uVouches != null && uVouches.Count > 0) ? Math.Round(uVouches.Average(v => v.Stars), 1) : 0.0
+                        avgStars = (uVouches != null && uVouches.Count > 0) ? Math.Round(uVouches.Average(v => v.Stars), 1) : 0.0,
+                        discordStatus
                     };
                 }
 
@@ -895,6 +1024,11 @@ namespace NiceTryBot.Services
                     activatedAtUtc = k.ActivatedAtUtc?.ToString("O"),
                     expiresAtUtc = expiresAt?.ToString("O"),
                     lastVerifiedAtUtc = k.LastVerifiedAtUtc?.ToString("O"),
+                    lastIp = k.LastIp ?? "",
+                    ipHistory = k.IpHistory ?? "",
+                    ipBanned,
+                    loaderOnline,
+                    isOnline = loaderOnline || isDiscordOnline,
                     createdByDiscordId = k.CreatedByDiscordId.ToString(CultureInfo.InvariantCulture),
                     createdByName = k.CreatedByName,
                     notes = k.Notes,
@@ -940,7 +1074,8 @@ namespace NiceTryBot.Services
                     botTag = _client.CurrentUser?.Username ?? "Senza Bot",
                     botId = (_client.CurrentUser?.Id ?? 0).ToString(CultureInfo.InvariantCulture),
                     guilds = guildSummaries,
-                    channels = textChannels
+                    channels = textChannels,
+                    presenceEnabled
                 },
                 stats = new
                 {
@@ -950,12 +1085,25 @@ namespace NiceTryBot.Services
                     unclaimed = unclaimedCount,
                     expired = expiredCount,
                     banned = bannedCount,
-                    hwidBound = hwidCount
+                    hwidBound = hwidCount,
+                    onlineNow = onlineCount
                 },
                 keys = keyItems
             };
 
             return JsonSerializer.Serialize(payload);
+        }
+
+        private string GetLiveDiscordStatus(ulong userId, bool presenceEnabled)
+        {
+            if (!presenceEnabled) return "disabled";
+            foreach (var guild in _client.Guilds)
+            {
+                var member = guild.GetUser(userId);
+                if (member != null) return member.Status.ToString();
+            }
+            var user = _client.GetUser(userId);
+            return user != null ? user.Status.ToString() : "Offline";
         }
 
         private async Task<CachedDiscordProfile?> ResolveDiscordUserAsync(ulong userId)
@@ -1329,7 +1477,7 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
 
   <section class='card'>
     <div class='filters'>
-      <input id='searchInput' placeholder='Buscar por key, usuario Discord, ID, HWID, nota o creador...' oninput='renderTable()'>
+      <input id='searchInput' placeholder='Buscar por key, usuario Discord, ID, IP, HWID, nota o creador...' oninput='renderTable()'>
       <select id='statusFilter' onchange='renderTable()'>
         <option value=''>Todos los estados</option>
         <option value='active'>Activas</option>
@@ -1359,6 +1507,7 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
             <th>Producto / Plan</th>
             <th>Estado / Restante</th>
             <th>Usuario Discord</th>
+            <th>Conexión / IP</th>
             <th>HWID</th>
             <th>Fechas (UTC)</th>
             <th>Acciones</th>
@@ -1386,6 +1535,7 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
 const csrf = document.querySelector('meta[name=csrf-token]').content;
 let stateData = { keys: [], stats: {}, me: {}, bot: {} };
 let quickStatus = '';
+let onlineOnly = false;
 let activeModalCode = null;
 
 function esc(v){
@@ -1460,9 +1610,32 @@ function syncSelectOptions(id, pairs, emptyLabel){
   if([...el.options].some(o => o.value === prev)) el.value = prev;
 }
 
+function fmtRel(iso){
+  if(!iso) return 'Sin conexiones';
+  const d = new Date(iso);
+  if(isNaN(d)) return esc(iso);
+  const sec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if(sec < 60) return 'Hace ' + sec + 's';
+  if(sec < 3600) return 'Hace ' + Math.floor(sec / 60) + 'm';
+  if(sec < 86400) return 'Hace ' + Math.floor(sec / 3600) + 'h';
+  return 'Hace ' + Math.floor(sec / 86400) + 'd';
+}
+
+function discordStatusText(st){
+  const map = { Online:'🟢 Discord Online', Idle:'🌙 Discord Ausente', DoNotDisturb:'⛔ No molestar', AFK:'🌙 AFK', Offline:'⚫ Discord Offline', Invisible:'⚫ Invisible' };
+  return map[st] || '';
+}
+
 function setQuickFilter(st){
-  quickStatus = (quickStatus === st) ? '' : st;
-  document.getElementById('statusFilter').value = quickStatus;
+  if(st === '__online__'){
+    onlineOnly = !onlineOnly;
+    quickStatus = '';
+    document.getElementById('statusFilter').value = '';
+  } else {
+    onlineOnly = false;
+    quickStatus = (quickStatus === st) ? '' : st;
+    document.getElementById('statusFilter').value = quickStatus;
+  }
   renderStats();
   renderTable();
 }
@@ -1471,6 +1644,7 @@ function renderStats(){
   const s = stateData.stats || {};
   const cards = [
     ['Total Keys', s.total ?? 0, ''],
+    ['Conectados ahora', s.onlineNow ?? 0, '__online__'],
     ['Activas', s.active ?? 0, 'active'],
     ['Sin activar', s.pending ?? 0, 'pending'],
     ['Sin reclamar', s.unclaimed ?? 0, 'unclaimed'],
@@ -1478,9 +1652,10 @@ function renderStats(){
     ['Baneadas', s.banned ?? 0, 'banned'],
     ['HWID vinculado', s.hwidBound ?? 0, '']
   ];
-  document.getElementById('statsGrid').innerHTML = cards.map(([label, val, st]) =>
-    `<div class='stat ${st && quickStatus===st ? 'active-filter' : ''}' onclick="setQuickFilter('${st}')"><div class='label'>${esc(label)}</div><div class='val'>${val}</div></div>`
-  ).join('');
+  document.getElementById('statsGrid').innerHTML = cards.map(([label, val, st]) => {
+    const active = (st === '__online__' && onlineOnly) || (st && st !== '__online__' && quickStatus === st);
+    return `<div class='stat ${active ? 'active-filter' : ''}' onclick="setQuickFilter('${st}')"><div class='label'>${esc(label)}</div><div class='val'>${val}</div></div>`;
+  }).join('');
 }
 
 function statusBadge(k){
@@ -1495,12 +1670,13 @@ function renderTable(){
   const plan = document.getElementById('planFilter').value;
 
   const filtered = (stateData.keys || []).filter(k => {
+    if(onlineOnly && !k.isOnline) return false;
     if(st && k.status !== st) return false;
     if(prod && k.product.toLowerCase() !== prod.toLowerCase()) return false;
     if(plan && k.duration.toLowerCase() !== plan.toLowerCase()) return false;
     if(q){
       const du = k.discordUser || {};
-      const hay = [k.code, k.product, k.duration, k.hwid, k.notes, k.createdByName, k.claimedByDiscordId, du.username, du.globalName, du.nickname, du.id].join(' ').toLowerCase();
+      const hay = [k.code, k.product, k.duration, k.hwid, k.lastIp, k.ipHistory, k.notes, k.createdByName, k.claimedByDiscordId, du.username, du.globalName, du.nickname, du.id].join(' ').toLowerCase();
       if(!hay.includes(q)) return false;
     }
     return true;
@@ -1508,7 +1684,7 @@ function renderTable(){
 
   const body = document.getElementById('keysBody');
   if(!filtered.length){
-    body.innerHTML = `<tr><td colspan='7' style='text-align:center;color:#9ca3af;padding:28px'>No hay keys que coincidan con el filtro.</td></tr>`;
+    body.innerHTML = `<tr><td colspan='8' style='text-align:center;color:#9ca3af;padding:28px'>No hay keys que coincidan con el filtro.</td></tr>`;
     return;
   }
 
@@ -1534,6 +1710,17 @@ function renderTable(){
       ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban')">Desbanear</button>`
       : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban')">Banear</button>`;
 
+    const dsTxt = du ? discordStatusText(du.discordStatus) : '';
+    const connBadge = k.loaderOnline
+      ? `<span class='badge st-active'>🟢 Conectado (Loader)</span>`
+      : (k.lastVerifiedAtUtc
+        ? `<span style='font-size:12px;color:#d1d5db'>${esc(fmtRel(k.lastVerifiedAtUtc))}</span>`
+        : `<span style='font-size:12px;color:#6b7280'>Sin conexiones</span>`);
+    const ipHtml = k.lastIp
+      ? `<div style='margin-top:4px'><code style='cursor:pointer' title='Copiar IP' onclick="copyText('${esc(k.lastIp)}')">${esc(k.lastIp)}</code>${k.ipBanned ? ` <span class='badge st-banned'>IP Ban</span>` : ''}</div>`
+      : `<div style='font-size:11px;color:#6b7280;margin-top:3px'>Sin IP registrada</div>`;
+    const dsHtml = dsTxt ? `<div style='font-size:11px;color:#9ca3af;margin-top:3px'>${esc(dsTxt)}</div>` : '';
+
     return `<tr>
       <td>
         <code style='cursor:pointer' onclick="copyText('${esc(k.code)}')">${esc(k.code)}</code>
@@ -1542,6 +1729,7 @@ function renderTable(){
       <td><b>${esc(k.product)}</b><div style='color:#9ca3af;font-size:12px'>Plan: ${esc(k.duration)}</div></td>
       <td>${statusBadge(k)}<div style='font-size:12px;color:#d1d5db;margin-top:4px'>${esc(k.remainingText)}</div></td>
       <td>${userHtml}</td>
+      <td>${connBadge}${dsHtml}${ipHtml}</td>
       <td>${hwidHtml}</td>
       <td style='font-size:11px;color:#9ca3af'>
         <div>Creada: ${fmtDate(k.createdAt)}</div>
@@ -1593,6 +1781,11 @@ function confirmDelete(code){
   doAction(code, 'delete');
 }
 
+function confirmDiscordBan(code, username){
+  if(!confirm('¿Banear del servidor de Discord a ' + (username || 'este usuario') + ' y bloquear su key e IP?')) return;
+  doAction(code, 'discord_ban');
+}
+
 function openModal(code){
   const k = stateData.keys.find(x => x.code === code);
   if(!k) return;
@@ -1613,6 +1806,7 @@ function openModal(code){
       </div>
       <div class='kv'>
         <span>En servidor</span><span>${du.inGuild ? 'Sí (' + esc(du.guildName) + ')' : 'No encontrado en el servidor'}</span>
+        <span>Estado Discord</span><span>${esc(discordStatusText(du.discordStatus) || 'Activa ENABLE_PRESENCE_INTENT para ver presencia')}</span>
         <span>Apodo</span><span>${esc(du.nickname || '—')}</span>
         <span>Rol Customer</span><span>${du.hasCustomerRole ? '✅ Sí' : '❌ No'}</span>
         <span>Cuenta creada</span><span>${fmtDate(du.accountCreatedUtc)}</span>
@@ -1642,7 +1836,10 @@ function openModal(code){
           <span>Creada por</span><span>${esc(k.createdByName || (k.createdByDiscordId !== '0' ? k.createdByDiscordId : 'Histórico'))}</span>
           <span>Activada</span><span>${fmtDate(k.activatedAtUtc)}</span>
           <span>Caduca</span><span>${fmtDate(k.expiresAtUtc)}</span>
-          <span>Último verify</span><span>${fmtDate(k.lastVerifiedAtUtc)}</span>
+          <span>Último verify</span><span>${fmtDate(k.lastVerifiedAtUtc)} (${esc(fmtRel(k.lastVerifiedAtUtc))})</span>
+          <span>Conexión</span><span>${k.loaderOnline ? '🟢 Conectado en loader ahora' : '⚫ Desconectado del loader'}</span>
+          <span>Última IP</span><span>${k.lastIp ? `<code style='cursor:pointer' onclick="copyText('${esc(k.lastIp)}')">${esc(k.lastIp)}</code>${k.ipBanned ? ` <span class='badge st-banned'>Baneada</span>` : ''}` : 'Sin IP registrada'}</span>
+          <span>Historial IPs</span><span style='font-size:11px;word-break:break-all'>${esc(k.ipHistory || '—')}</span>
           <span>Baneada</span><span>${k.banned ? 'Sí (' + fmtDate(k.bannedAtUtc) + ')' : 'No'}</span>
         </div>
         <div class='row-form'>
@@ -1661,7 +1858,9 @@ function openModal(code){
         <div style='margin-top:12px;display:flex;flex-wrap:wrap;gap:6px'>
           <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','reset')">Reset HWID</button>
           <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','reset_activation')">Reiniciar activación</button>
-          ${k.banned ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban')">Desbanear</button>` : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban')">Banear</button>`}
+          ${k.banned ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban')">Desbanear</button>` : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban')">Banear Key</button>`}
+          ${k.lastIp ? (k.ipBanned ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban_ip',{ip:'${esc(k.lastIp)}'})">Desbanear IP</button>` : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban_ip',{ip:'${esc(k.lastIp)}'})">Banear IP</button>`) : ''}
+          ${du ? `<button class='btn-danger btn-sm' onclick="confirmDiscordBan('${esc(k.code)}','${esc(du.username || du.id)}')">Banear en Discord</button>` : ''}
           <button class='btn-danger btn-sm' onclick="confirmDelete('${esc(k.code)}')">Eliminar</button>
         </div>
       </div>
