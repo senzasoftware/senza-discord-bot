@@ -258,38 +258,6 @@ namespace NiceTryBot.Services
                     return;
                 }
 
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/admin/seed-db")
-                {
-                    var expectedSeedToken = Environment.GetEnvironmentVariable("DB_SEED_TOKEN");
-                    if (string.IsNullOrWhiteSpace(expectedSeedToken))
-                    {
-                        await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"Not found\"}");
-                        return;
-                    }
-                    var providedToken = ctx.Request.Headers["X-Seed-Token"] ?? "";
-                    if (string.IsNullOrEmpty(providedToken) ||
-                        !CryptographicOperations.FixedTimeEquals(
-                            Encoding.UTF8.GetBytes(providedToken),
-                            Encoding.UTF8.GetBytes(expectedSeedToken)))
-                    {
-                        await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}");
-                        return;
-                    }
-
-                    using var ms = new MemoryStream();
-                    await ctx.Request.InputStream.CopyToAsync(ms);
-                    var (imported, skipped, importedVouches, importedTickets) = _db.ImportKeysFromSqliteBytes(ms.ToArray());
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
-                    {
-                        ok = true,
-                        imported,
-                        skipped,
-                        importedVouches,
-                        importedTickets
-                    }));
-                    return;
-                }
-
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/import-db")
                 {
                     var session = GetSession(ctx);
