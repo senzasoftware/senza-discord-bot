@@ -1,0 +1,27 @@
+# Railway deployment
+
+This bot serves the private Discord-OAuth2 key panel at `/panel` and the verification endpoint at `/api/verify`.
+
+## Deploy
+
+1. Put this project folder in a **private** GitHub repository. Do not add `NiceTryBotDatabase.db`, `.env`, or logs to Git.
+2. Attach a Railway Volume to the service with mount path `/data`.
+3. Upload the live database containing all keys before setting `DATABASE_PATH`:
+
+   ```powershell
+   railway volume files upload "C:\Users\senza\Downloads\nice_try_bot\Nice try bot\bin\Release\net8.0\NiceTryBotDatabase.db" /NiceTryBotDatabase.db
+   ```
+
+4. Set these variables on the Railway service:
+
+   | Variable | Value |
+   | --- | --- |
+   | `DATABASE_PATH` | `/data/NiceTryBotDatabase.db` |
+   | `DISCORD_BOT_TOKEN` | Your Discord bot token |
+   | `DISCORD_CLIENT_ID` | Discord Application / Client ID |
+   | `DISCORD_CLIENT_SECRET` | Discord OAuth2 Client Secret |
+   | `ALLOWED_PANEL_DISCORD_IDS` | Comma-separated Discord IDs allowed in `/panel` (`272526440824832000,1420498394329124894`) |
+
+5. In the Discord Developer Portal -> **OAuth2 -> Redirects**, add:
+   `https://<your-railway-domain>/panel/callback`
+6. Open `https://<your-railway-domain>/panel` and sign in with either authorized Discord account.
