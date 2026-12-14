@@ -232,5 +232,32 @@ namespace NiceTryBot.Modules
             _keyService.AddTime(key, days, hours, out var msg);
             await RespondAsync(msg, ephemeral: true);
         }
+
+        [SlashCommand("keylist", "List recent keys registered in database (Owner/Admin)")]
+        [RequireFullAccessSlash]
+        public async Task KeyListAsync([Summary("limit", "Number of recent keys (1-25)")] int limit = 15)
+        {
+            limit = Math.Clamp(limit, 1, 25);
+            var all = _keyService.GetAllKeys();
+            if (all.Count == 0)
+            {
+                await RespondAsync("No keys in database. / No hay keys en la base de datos.", ephemeral: true);
+                return;
+            }
+
+            var lines = all.Take(limit).Select(k =>
+            {
+                string status = k.Banned ? "BANNED" : (k.ClaimedByDiscordId != 0 ? $"<@{k.ClaimedByDiscordId}>" : "Unclaimed");
+                return $"`{k.Code}` · **{k.Product}** ({k.Duration}) · {status}";
+            });
+
+            var embed = new EmbedBuilder()
+                .WithTitle($"Database Keys ({all.Count} total)")
+                .WithDescription(string.Join("\n", lines))
+                .WithColor(new Color(0x89, 0x2B, 0xE2))
+                .Build();
+
+            await RespondAsync(embed: embed, ephemeral: true);
+        }
     }
 }

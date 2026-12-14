@@ -235,7 +235,7 @@ namespace NiceTryBot.Services
             }
         }
 
-        public (int imported, int skipped) ImportKeysFromSqliteBytes(byte[] dbBytes)
+        public (int imported, int skipped, int importedVouches, int importedTickets) ImportKeysFromSqliteBytes(byte[] dbBytes)
         {
             if (dbBytes.Length < 100 || dbBytes.Length > 25 * 1024 * 1024)
                 throw new InvalidOperationException("Invalid SQLite file size.");
@@ -249,71 +249,121 @@ namespace NiceTryBot.Services
             {
                 File.WriteAllBytes(tempPath, dbBytes);
                 var incoming = new List<Key>();
+                var incomingVouches = new List<VouchRecord>();
+                var incomingTickets = new List<TicketRecord>();
 
                 using (var src = new SqliteConnection($"Data Source={tempPath};Mode=ReadOnly"))
                 {
                     src.Open();
-                    var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                    using (var pragma = src.CreateCommand())
+                    HashSet<string> GetCols(string table)
                     {
-                        pragma.CommandText = "PRAGMA table_info(Keys);";
+                        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        using var pragma = src.CreateCommand();
+                        pragma.CommandText = $"PRAGMA table_info({table});";
                         using var pr = pragma.ExecuteReader();
-                        while (pr.Read())
-                        {
-                            cols.Add(pr.GetString(1));
-                        }
+                        while (pr.Read()) set.Add(pr.GetString(1));
+                        return set;
                     }
 
+                    var cols = GetCols("Keys");
                     if (!cols.Contains("Code"))
                         throw new InvalidOperationException("No Keys table found in uploaded database.");
 
-                    using var cmd = src.CreateCommand();
-                    cmd.CommandText = "SELECT * FROM Keys;";
-                    using var r = cmd.ExecuteReader();
-
-                    string GetStr(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
-                        ? Convert.ToString(r.GetValue(r.GetOrdinal(name))) ?? string.Empty
-                        : string.Empty;
-                    ulong GetUlong(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
-                        ? Convert.ToUInt64(r.GetValue(r.GetOrdinal(name)))
-                        : 0UL;
-                    bool GetBool(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
-                        && Convert.ToInt64(r.GetValue(r.GetOrdinal(name))) != 0;
-                    DateTime? GetDate(string name)
+                    using (var cmd = src.CreateCommand())
                     {
-                        if (!cols.Contains(name) || r.IsDBNull(r.GetOrdinal(name))) return null;
-                        var val = Convert.ToString(r.GetValue(r.GetOrdinal(name)));
-                        return DateTime.TryParse(val, out var dt) ? dt : null;
+                        cmd.CommandText = "SELECT * FROM Keys;";
+                        using var r = cmd.ExecuteReader();
+
+                        string GetStr(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
+                            ? Convert.ToString(r.GetValue(r.GetOrdinal(name))) ?? string.Empty
+                            : string.Empty;
+                        ulong GetUlong(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
+                            ? Convert.ToUInt64(r.GetValue(r.GetOrdinal(name)))
+                            : 0UL;
+                        bool GetBool(string name) => cols.Contains(name) && !r.IsDBNull(r.GetOrdinal(name))
+                            && Convert.ToInt64(r.GetValue(r.GetOrdinal(name))) != 0;
+                        DateTime? GetDate(string name)
+                        {
+                            if (!cols.Contains(name) || r.IsDBNull(r.GetOrdinal(name))) return null;
+                            var val = Convert.ToString(r.GetValue(r.GetOrdinal(name)));
+                            return DateTime.TryParse(val, out var dt) ? dt : null;
+                        }
+
+                        while (r.Read())
+                        {
+                            var code = GetStr("Code").Trim();
+                            if (string.IsNullOrWhiteSpace(code)) continue;
+                            incoming.Add(new Key
+                            {
+                                Code = code,
+                                Product = GetStr("Product"),
+                                Duration = GetStr("Duration"),
+                                HWID = GetStr("HWID"),
+                                Banned = GetBool("Banned"),
+                                OwnerId = GetUlong("OwnerId"),
+                                ClaimedByDiscordId = GetUlong("ClaimedByDiscordId"),
+                                CreatedAt = GetDate("CreatedAt") ?? DateTime.UtcNow,
+                                ActivatedAtUtc = GetDate("ActivatedAtUtc"),
+                                CreatedByDiscordId = GetUlong("CreatedByDiscordId"),
+                                CreatedByName = GetStr("CreatedByName"),
+                                ClaimedByUsername = GetStr("ClaimedByUsername"),
+                                ClaimedByGlobalName = GetStr("ClaimedByGlobalName"),
+                                ClaimedByAvatarUrl = GetStr("ClaimedByAvatarUrl"),
+                                Notes = GetStr("Notes"),
+                                BannedAtUtc = GetDate("BannedAtUtc"),
+                                LastVerifiedAtUtc = GetDate("LastVerifiedAtUtc")
+                            });
+                        }
                     }
 
-                    while (r.Read())
+                    var vCols = GetCols("Vouches");
+                    if (vCols.Contains("UserId"))
                     {
-                        var code = GetStr("Code").Trim();
-                        if (string.IsNullOrWhiteSpace(code)) continue;
-                        incoming.Add(new Key
+                        using var vCmd = src.CreateCommand();
+                        vCmd.CommandText = "SELECT * FROM Vouches;";
+                        using var vr = vCmd.ExecuteReader();
+                        while (vr.Read())
                         {
-                            Code = code,
-                            Product = GetStr("Product"),
-                            Duration = GetStr("Duration"),
-                            HWID = GetStr("HWID"),
-                            Banned = GetBool("Banned"),
-                            OwnerId = GetUlong("OwnerId"),
-                            ClaimedByDiscordId = GetUlong("ClaimedByDiscordId"),
-                            CreatedAt = GetDate("CreatedAt") ?? DateTime.UtcNow,
-                            ActivatedAtUtc = GetDate("ActivatedAtUtc"),
-                            CreatedByDiscordId = GetUlong("CreatedByDiscordId"),
-                            CreatedByName = GetStr("CreatedByName"),
-                            ClaimedByUsername = GetStr("ClaimedByUsername"),
-                            ClaimedByGlobalName = GetStr("ClaimedByGlobalName"),
-                            ClaimedByAvatarUrl = GetStr("ClaimedByAvatarUrl"),
-                            Notes = GetStr("Notes"),
-                            BannedAtUtc = GetDate("BannedAtUtc"),
-                            LastVerifiedAtUtc = GetDate("LastVerifiedAtUtc")
-                        });
+                            incomingVouches.Add(new VouchRecord
+                            {
+                                UserId = Convert.ToUInt64(vr.GetValue(vr.GetOrdinal("UserId"))),
+                                Username = Convert.ToString(vr.GetValue(vr.GetOrdinal("Username"))) ?? "",
+                                Stars = Convert.ToInt32(vr.GetValue(vr.GetOrdinal("Stars"))),
+                                Message = Convert.ToString(vr.GetValue(vr.GetOrdinal("Message"))) ?? "",
+                                IsAnonymous = Convert.ToInt64(vr.GetValue(vr.GetOrdinal("IsAnonymous"))) != 0,
+                                AnonymousCode = vr.IsDBNull(vr.GetOrdinal("AnonymousCode")) ? null : Convert.ToString(vr.GetValue(vr.GetOrdinal("AnonymousCode"))),
+                                ImageUrl = vr.IsDBNull(vr.GetOrdinal("ImageUrl")) ? null : Convert.ToString(vr.GetValue(vr.GetOrdinal("ImageUrl"))),
+                                ChannelId = Convert.ToUInt64(vr.GetValue(vr.GetOrdinal("ChannelId"))),
+                                MessageId = Convert.ToUInt64(vr.GetValue(vr.GetOrdinal("MessageId"))),
+                                CreatedAtUtc = DateTime.TryParse(Convert.ToString(vr.GetValue(vr.GetOrdinal("CreatedAtUtc"))), out var vdt) ? vdt : DateTime.UtcNow
+                            });
+                        }
+                    }
+
+                    var tCols = GetCols("Tickets");
+                    if (tCols.Contains("ChannelId"))
+                    {
+                        using var tCmd = src.CreateCommand();
+                        tCmd.CommandText = "SELECT * FROM Tickets;";
+                        using var tr = tCmd.ExecuteReader();
+                        while (tr.Read())
+                        {
+                            incomingTickets.Add(new TicketRecord
+                            {
+                                GuildId = Convert.ToUInt64(tr.GetValue(tr.GetOrdinal("GuildId"))),
+                                ChannelId = Convert.ToUInt64(tr.GetValue(tr.GetOrdinal("ChannelId"))),
+                                UserId = Convert.ToUInt64(tr.GetValue(tr.GetOrdinal("UserId"))),
+                                Subject = Convert.ToString(tr.GetValue(tr.GetOrdinal("Subject"))) ?? "",
+                                IsOpen = Convert.ToInt64(tr.GetValue(tr.GetOrdinal("IsOpen"))) != 0,
+                                ClaimedByUserId = tr.IsDBNull(tr.GetOrdinal("ClaimedByUserId")) ? null : Convert.ToUInt64(tr.GetValue(tr.GetOrdinal("ClaimedByUserId"))),
+                                CreatedAtUtc = DateTime.TryParse(Convert.ToString(tr.GetValue(tr.GetOrdinal("CreatedAtUtc"))), out var cdt) ? cdt : DateTime.UtcNow,
+                                ClosedAtUtc = tr.IsDBNull(tr.GetOrdinal("ClosedAtUtc")) ? null : (DateTime.TryParse(Convert.ToString(tr.GetValue(tr.GetOrdinal("ClosedAtUtc"))), out var cldt) ? cldt : null)
+                            });
+                        }
                     }
                 }
 
-                int imported = 0, skipped = 0;
+                int imported = 0, skipped = 0, importedVouches = 0, importedTickets = 0;
                 lock (_dbLock)
                 {
                     foreach (var k in incoming)
@@ -326,11 +376,27 @@ namespace NiceTryBot.Services
                         _context.Keys.Add(k);
                         imported++;
                     }
-                    if (imported > 0)
+                    foreach (var v in incomingVouches)
+                    {
+                        if (!_context.Vouches.Any(x => x.MessageId == v.MessageId))
+                        {
+                            _context.Vouches.Add(v);
+                            importedVouches++;
+                        }
+                    }
+                    foreach (var t in incomingTickets)
+                    {
+                        if (!_context.Tickets.Any(x => x.ChannelId == t.ChannelId))
+                        {
+                            _context.Tickets.Add(t);
+                            importedTickets++;
+                        }
+                    }
+                    if (imported > 0 || importedVouches > 0 || importedTickets > 0)
                         _context.SaveChanges();
                 }
 
-                return (imported, skipped);
+                return (imported, skipped, importedVouches, importedTickets);
             }
             finally
             {
