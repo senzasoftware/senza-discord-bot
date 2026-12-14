@@ -1,4 +1,4 @@
-﻿using Discord;
+using Discord;
 using Discord.Commands;
 using Discord.Interactions;
 using Discord.WebSocket;
@@ -78,6 +78,7 @@ namespace NiceTryBot
             _interactions.Log += LogAsync;
             _commands.Log += LogAsync;
             _client.Ready += ReadyAsync;
+            var db = _services.GetRequiredService<DatabaseService>();
             var welcome = _services.GetRequiredService<WelcomeService>();
             _client.UserJoined += async user =>
             {
@@ -90,6 +91,22 @@ namespace NiceTryBot
                     await LogAsync(new LogMessage(LogSeverity.Error, "Welcome",
                         $"Could not send welcome in guild {user.Guild.Id}.", ex));
                 }
+            };
+            _client.UserLeft += (guild, user) =>
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await TicketInteractionModule.CloseOpenTicketsOnUserLeftAsync(db, guild, user);
+                    }
+                    catch (Exception ex)
+                    {
+                        await LogAsync(new LogMessage(LogSeverity.Error, "Tickets",
+                            $"Could not close open tickets for user {user.Id} leaving guild {guild.Id}.", ex));
+                    }
+                });
+                return Task.CompletedTask;
             };
             _client.InteractionCreated += HandleInteraction;
             _client.MessageReceived += HandleCommandAsync;

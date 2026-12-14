@@ -447,32 +447,83 @@ namespace NiceTryBot.Modules
 
             if (Context.Channel is SocketTextChannel textCh)
             {
-                ulong? catId = textCh.CategoryId;
-                ulong closedChId = textCh.Id;
                 var guild = Context.Guild;
-
                 _ = Task.Run(async () =>
                 {
                     await Task.Delay(5000);
-                    try { await textCh.DeleteAsync(); } catch { }
-
-                    if (catId.HasValue && guild != null)
-                    {
-                        try
-                        {
-                            var cat = guild.GetCategoryChannel(catId.Value);
-                            if (cat != null && cat.Name.EndsWith(" tickets", StringComparison.OrdinalIgnoreCase))
-                            {
-                                bool hasOtherChannels = cat.Channels.Any(c => c.Id != closedChId);
-                                if (!hasOtherChannels)
-                                {
-                                    await cat.DeleteAsync();
-                                }
-                            }
-                        }
-                        catch { }
-                    }
+                    await DeleteTicketChannelAndEmptyCategoryAsync(guild, textCh);
                 });
+            }
+        }
+
+        internal static async Task CloseOpenTicketsOnUserLeftAsync(DatabaseService db, SocketGuild guild, SocketUser user)
+        {
+            var openTickets = db.GetUserTickets(guild.Id, user.Id)
+                .Where(t => t.IsOpen)
+                .ToList();
+
+            var handledChannelIds = new HashSet<ulong>();
+            foreach (var ticket in openTickets)
+            {
+                ticket.IsOpen = false;
+                ticket.ClosedAtUtc = DateTime.UtcNow;
+                db.UpdateTicket(ticket);
+                handledChannelIds.Add(ticket.ChannelId);
+
+                var ch = guild.GetTextChannel(ticket.ChannelId);
+                if (ch != null)
+                {
+                    try
+                    {
+                        var embed = new EmbedBuilder()
+                            .WithDescription($"🔒 <@{user.Id}> (`{user.Username}`) left the server — closing ticket automatically.\n🔒 <@{user.Id}> (`{user.Username}`) salió del servidor — cerrando ticket automáticamente.")
+                            .WithColor(new Color(0x89, 0x2B, 0xE2))
+                            .Build();
+                        await ch.SendMessageAsync(embed: embed);
+                    }
+                    catch { }
+
+                    await Task.Delay(2000);
+                    await DeleteTicketChannelAndEmptyCategoryAsync(guild, ch);
+                }
+            }
+
+            // Fallback: close any untrackable ticket channel whose topic mentions this user ID
+            string idMarker = $"({user.Id})";
+            foreach (var ch in guild.TextChannels.ToList())
+            {
+                if (handledChannelIds.Contains(ch.Id)) continue;
+                if (IsTicketChannelName(ch.Name) &&
+                    !string.IsNullOrEmpty(ch.Topic) &&
+                    ch.Topic.Contains(idMarker, StringComparison.Ordinal))
+                {
+                    await DeleteTicketChannelAndEmptyCategoryAsync(guild, ch);
+                }
+            }
+        }
+
+        private static async Task DeleteTicketChannelAndEmptyCategoryAsync(SocketGuild? guild, SocketTextChannel textCh)
+        {
+            ulong? catId = textCh.CategoryId;
+            ulong closedChId = textCh.Id;
+
+            try { await textCh.DeleteAsync(); } catch { }
+
+            if (catId.HasValue && guild != null)
+            {
+                try
+                {
+                    var cat = guild.GetCategoryChannel(catId.Value);
+                    if (cat != null && cat.Name.EndsWith(" tickets", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool hasOtherChannels = cat.Channels.Any(c => c.Id != closedChId);
+                        if (!hasOtherChannels)
+                        {
+                            await cat.DeleteAsync();
+                        }
+                    }
+                }
+                catch { }
             }
         }
 
