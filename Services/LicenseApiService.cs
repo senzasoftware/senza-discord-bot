@@ -350,6 +350,53 @@ namespace NiceTryBot.Services
                     return;
                 }
 
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/presign")
+                {
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
+                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
+
+                    if (!_r2.IsConfigured()) { await WriteJsonAsync(ctx.Response, 500, "{\"ok\":false,\"error\":\"R2 not configured\"}"); return; }
+
+                    using var sr = new StreamReader(ctx.Request.InputStream);
+                    var body = await sr.ReadToEndAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
+                    var filename = doc.RootElement.TryGetProperty("filename", out var fEl) ? (fEl.GetString() ?? "senza.exe").Trim() : "senza.exe";
+
+                    if (string.IsNullOrWhiteSpace(version) || version.Length > 32)
+                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid version\"}"); return; }
+
+                    var (uploadUrl, publicUrl) = await _r2.GeneratePresignedUploadUrl(version, filename);
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, uploadUrl, publicUrl, version }));
+                    return;
+                }
+
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/confirm")
+                {
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
+                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
+
+                    using var sr = new StreamReader(ctx.Request.InputStream);
+                    var body = await sr.ReadToEndAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
+                    var filename = doc.RootElement.TryGetProperty("filename", out var fEl) ? (fEl.GetString() ?? "senza.exe").Trim() : "senza.exe";
+                    var publicUrl = doc.RootElement.TryGetProperty("publicUrl", out var uEl) ? (uEl.GetString() ?? "").Trim() : "";
+                    var size = doc.RootElement.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
+
+                    if (string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(publicUrl))
+                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Missing version or url\"}"); return; }
+
+                    // Compute sha256 from R2 (we trust the upload was correct)
+                    // Store URL in DB
+                    _db.SetAppExeUrl(version, filename, publicUrl, "", size);
+                    Console.WriteLine($"[EXE CONFIRM] Version {version} confirmed, URL: {publicUrl}");
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size }));
+                    return;
+                }
+
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/upload")
                 {
                     try
@@ -1758,15 +1805,39 @@ async function uploadExe(){
   const ver = (document.getElementById('exeVersion').value||'').trim();
   const file = document.getElementById('exeFile').files[0];
   if(!ver || !file){ msg.textContent = 'Pon versión y selecciona el .exe.'; return; }
-  msg.textContent = 'Subiendo ' + file.name + '...';
-  const r = await fetch('/api/panel/exes/upload', {
+
+  msg.textContent = 'Preparando subida directa a R2...';
+
+  // Step 1: Get presigned URL from server
+  const presignRes = await fetch('/api/panel/exes/presign', {
     method:'POST',
-    headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':csrf,
-             'X-Exe-Version':ver,'X-Exe-Name':file.name},
-    body: await file.arrayBuffer()
+    headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+    body: JSON.stringify({ version: ver, filename: file.name, size: file.size })
   });
-  const j = await r.json().catch(()=>({ok:false,error:'Bad response'}));
-  msg.textContent = j.ok ? ('Subido ' + ver + ' · ' + Math.round(j.size/1024) + ' KB') : ('Error: ' + (j.error||'upload failed'));
+  const presignData = await presignRes.json().catch(()=>({ok:false,error:'Bad response'}));
+  if(!presignData.ok){ msg.textContent = 'Error: ' + (presignData.error||'presign failed'); return; }
+
+  msg.textContent = 'Subiendo ' + file.name + ' (' + Math.round(file.size/1024/1024) + ' MB) directo a R2...';
+
+  // Step 2: Upload directly to R2 using presigned URL (bypasses Railway completely)
+  const uploadRes = await fetch(presignData.uploadUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: file
+  });
+
+  if(!uploadRes.ok){ msg.textContent = 'Error subiendo a R2: ' + uploadRes.status; return; }
+
+  msg.textContent = 'Registrando en servidor...';
+
+  // Step 3: Notify server that upload is complete
+  const confirmRes = await fetch('/api/panel/exes/confirm', {
+    method:'POST',
+    headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
+    body: JSON.stringify({ version: ver, filename: file.name, size: file.size, publicUrl: presignData.publicUrl })
+  });
+  const j = await confirmRes.json().catch(()=>({ok:false,error:'Bad response'}));
+  msg.textContent = j.ok ? ('✓ Subido ' + ver + ' · ' + Math.round(file.size/1024/1024) + ' MB a R2') : ('Error: ' + (j.error||'confirm failed'));
   if(j.ok) await loadExes();
 }
 

@@ -42,6 +42,31 @@ namespace NiceTryBot.Services
             return _s3Client != null;
         }
 
+        public async Task<(string uploadUrl, string publicUrl)> GeneratePresignedUploadUrl(string version, string fileName)
+        {
+            if (_s3Client == null)
+                throw new InvalidOperationException("R2 is not configured");
+
+            var key = $"senza-{version}.exe";
+
+            var request = new GetPreSignedUrlRequest
+            {
+                BucketName = _bucketName,
+                Key = key,
+                Verb = HttpVerb.PUT,
+                Expires = DateTime.UtcNow.AddMinutes(30),
+                ContentType = "application/octet-stream"
+            };
+
+            var uploadUrl = await Task.Run(() => _s3Client.GetPreSignedURL(request));
+            var publicUrl = $"{_publicBaseUrl.TrimEnd('/')}/{key}";
+
+            Console.WriteLine($"[R2] Generated presigned URL for {key}");
+            Console.WriteLine($"[R2] Public URL will be: {publicUrl}");
+
+            return (uploadUrl, publicUrl);
+        }
+
         public async Task<string> UploadExeAsync(string version, byte[] exeBytes)
         {
             if (_s3Client == null)
