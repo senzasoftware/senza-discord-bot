@@ -710,7 +710,28 @@ namespace NiceTryBot.Services
             public string FileName { get; set; } = "";
             public string Sha256 { get; set; } = "";
             public long Size { get; set; }
+            public string DownloadUrl { get; set; } = "";
             public string UploadedAtUtc { get; set; } = "";
+        }
+
+        private void EnsureAppExeDownloadUrlColumn(System.Data.Common.DbConnection conn)
+        {
+            using var checkCmd = conn.CreateCommand();
+            checkCmd.CommandText = "PRAGMA table_info(AppExes)";
+            bool hasUrlColumn = false;
+            using (var r = checkCmd.ExecuteReader())
+            {
+                while (r.Read())
+                {
+                    if (r.GetString(1) == "DownloadUrl") { hasUrlColumn = true; break; }
+                }
+            }
+            if (!hasUrlColumn)
+            {
+                using var alterCmd = conn.CreateCommand();
+                alterCmd.CommandText = "ALTER TABLE AppExes ADD COLUMN DownloadUrl TEXT";
+                alterCmd.ExecuteNonQuery();
+            }
         }
 
         private static string Sha256Hex(byte[] bytes)
@@ -727,24 +748,7 @@ namespace NiceTryBot.Services
                 var conn = _context.Database.GetDbConnection();
                 if (conn.State != System.Data.ConnectionState.Open) conn.Open();
 
-                using (var checkCmd = conn.CreateCommand())
-                {
-                    checkCmd.CommandText = "PRAGMA table_info(AppExes)";
-                    bool hasUrlColumn = false;
-                    using (var r = checkCmd.ExecuteReader())
-                    {
-                        while (r.Read())
-                        {
-                            if (r.GetString(1) == "DownloadUrl") { hasUrlColumn = true; break; }
-                        }
-                    }
-                    if (!hasUrlColumn)
-                    {
-                        using var alterCmd = conn.CreateCommand();
-                        alterCmd.CommandText = "ALTER TABLE AppExes ADD COLUMN DownloadUrl TEXT";
-                        alterCmd.ExecuteNonQuery();
-                    }
-                }
+                EnsureAppExeDownloadUrlColumn(conn);
 
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = @"
@@ -775,13 +779,14 @@ namespace NiceTryBot.Services
             {
                 var conn = _context.Database.GetDbConnection();
                 if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                EnsureAppExeDownloadUrlColumn(conn);
                 using var cmd = conn.CreateCommand();
                 cmd.CommandText = @"
-                    INSERT INTO AppExes (Version, FileName, Sha256, Bytes, UploadedAtUtc)
-                    VALUES ($v, $f, $h, $b, $t)
+                    INSERT INTO AppExes (Version, FileName, Sha256, Bytes, DownloadUrl, UploadedAtUtc)
+                    VALUES ($v, $f, $h, $b, NULL, $t)
                     ON CONFLICT(Version) DO UPDATE SET
                         FileName=excluded.FileName, Sha256=excluded.Sha256,
-                        Bytes=excluded.Bytes, UploadedAtUtc=excluded.UploadedAtUtc;";
+                        Bytes=excluded.Bytes, DownloadUrl=NULL, UploadedAtUtc=excluded.UploadedAtUtc;";
                 void AddP(string n, object val)
                 {
                     var p = cmd.CreateParameter();
@@ -805,8 +810,9 @@ namespace NiceTryBot.Services
                 var list = new List<AppExeInfo>();
                 var conn = _context.Database.GetDbConnection();
                 if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                EnsureAppExeDownloadUrlColumn(conn);
                 using var cmd = conn.CreateCommand();
-                cmd.CommandText = @"SELECT Version, FileName, Sha256, COALESCE(length(Bytes), 0), UploadedAtUtc FROM AppExes ORDER BY UploadedAtUtc DESC;";
+                cmd.CommandText = @"SELECT Version, FileName, Sha256, COALESCE(length(Bytes), 0), COALESCE(DownloadUrl, ''), UploadedAtUtc FROM AppExes ORDER BY UploadedAtUtc DESC;";
                 using var r = cmd.ExecuteReader();
                 while (r.Read())
                 {
@@ -816,10 +822,25 @@ namespace NiceTryBot.Services
                         FileName = r.IsDBNull(1) ? "" : r.GetString(1),
                         Sha256 = r.IsDBNull(2) ? "" : r.GetString(2),
                         Size = r.IsDBNull(3) ? 0L : r.GetInt64(3),
-                        UploadedAtUtc = r.IsDBNull(4) ? "" : r.GetString(4)
+                        DownloadUrl = r.IsDBNull(4) ? "" : r.GetString(4),
+                        UploadedAtUtc = r.IsDBNull(5) ? "" : r.GetString(5)
                     });
                 }
                 return list;
+            }
+        }
+
+        public bool TouchAppExe(string version)
+        {
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"UPDATE AppExes SET UploadedAtUtc=$t WHERE Version=$v;";
+                var pt = cmd.CreateParameter(); pt.ParameterName = "$t"; pt.Value = DateTime.UtcNow.ToString("o"); cmd.Parameters.Add(pt);
+                var pv = cmd.CreateParameter(); pv.ParameterName = "$v"; pv.Value = version; cmd.Parameters.Add(pv);
+                return cmd.ExecuteNonQuery() > 0;
             }
         }
 

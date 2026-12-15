@@ -336,6 +336,30 @@ pre.codebox{
 
     <section class='card'>
       <div class='card-head'>
+        <div class='card-title'>🚀 Auto-Update Loader (.exe) <span id='mainExeBadge' class='badge st-info'>Cargando versión...</span></div>
+        <div style='display:flex;gap:8px;align-items:center;flex-wrap:wrap'>
+          <span id='mainExeUrl' class='small muted'></span>
+          <button class='btn-ghost btn-xs' onclick="switchTab('exes')">Historial / URL R2</button>
+        </div>
+      </div>
+      <div class='gen-grid' style='grid-template-columns:160px minmax(220px,1.5fr) 230px'>
+        <div>
+          <label class='fld'>Nueva versión</label>
+          <input id='quickExeVersion' placeholder='Ej: 1.0.8'>
+        </div>
+        <div>
+          <label class='fld'>Archivo .exe del Loader</label>
+          <input id='quickExeFile' type='file' accept='.exe' style='padding:6px 10px'>
+        </div>
+        <div>
+          <button id='quickExeBtn' class='btn-cyan' style='width:100%;height:38px' onclick="uploadExeUpdate('quickExeVersion','quickExeFile','quickExeMsg','quickExeBtn')">⬆ Subir y Actualizar para todos</button>
+        </div>
+      </div>
+      <div id='quickExeMsg' class='small muted' style='margin-top:8px'></div>
+    </section>
+
+    <section class='card'>
+      <div class='card-head'>
         <div class='card-title'>⚡ Generador rápido de Keys</div>
         <small class='muted'>Guardado inmediato en SQLite · Autocompletado de miembros de Discord</small>
       </div>
@@ -598,14 +622,19 @@ pre.codebox{
   <div class='tab-pane' id='tab-exes'>
     <section class='card'>
       <div class='card-head'>
-        <div class='card-title'>📦 Exes · Auto-Update (Cloudflare R2)</div>
+        <div class='card-title'>📦 Exes · Auto-Update (R2 &amp; Servidor) <span id='tabExeBadge' class='badge st-info'>—</span></div>
         <button class='btn-ghost btn-sm' onclick='loadExes()'>↻ Recargar</button>
       </div>
-      <p class='small muted' style='margin-top:0'>Sube el exe a R2 (y actualiza <code>version.json</code> si usas R2 directo) o registra una versión manual en SQLite para <code>/api/version</code> y <code>/api/exe</code>.</p>
+      <p class='small muted' style='margin-top:0'>Sube el nuevo <code>.exe</code> directamente aquí (actualiza R2 <code>version.json</code> o sirve vía <code>/api/exe</code> para que todos los usuarios instalados reciban la actualización automática) o registra una URL pública manual.</p>
+      <div class='row-form' style='margin-bottom:10px'>
+        <input id='tabExeVersion' placeholder='Versión (ej: 1.0.8)' style='max-width:170px'>
+        <input id='tabExeFile' type='file' accept='.exe' style='padding:6px 10px;flex:1 1 240px'>
+        <button id='tabExeBtn' class='btn-cyan btn-sm' onclick="uploadExeUpdate('tabExeVersion','tabExeFile','exeMsg','tabExeBtn')">⬆ Subir .exe y Publicar</button>
+      </div>
       <div class='row-form' style='margin-bottom:12px'>
-        <input id='exeVersion' placeholder='Versión (ej: 1.0.6)'>
-        <input id='exeUrl' placeholder='URL pública de R2 (https://.../senza-1.0.6.exe)' style='flex:2 1 260px'>
-        <button class='btn-sm' onclick='registerExe()'>+ Registrar exe</button>
+        <input id='exeVersion' placeholder='Versión URL manual (ej: 1.0.8)' style='max-width:190px'>
+        <input id='exeUrl' placeholder='URL pública de R2 (https://.../senza-1.0.8.exe)' style='flex:2 1 260px'>
+        <button class='btn-ghost btn-sm' onclick='registerExe()'>+ Registrar URL R2</button>
       </div>
       <div id='exeMsg' class='small muted' style='margin-bottom:12px'></div>
       <div class='table-wrap'>
@@ -614,10 +643,10 @@ pre.codebox{
             <tr>
               <th>Versión</th>
               <th>Archivo</th>
-              <th>Tamaño</th>
+              <th>Destino / Tamaño</th>
               <th>SHA256</th>
               <th>Fecha (UTC)</th>
-              <th>Acción</th>
+              <th>Acciones</th>
             </tr>
           </thead>
           <tbody id='exeListBody'></tbody>
@@ -762,6 +791,7 @@ async function loadData(){
     document.getElementById('cntKeys').textContent = data.stats.total ?? 0;
     document.getElementById('cntEvents').textContent = data.recentEventsCount ?? 0;
     document.getElementById('cntBannedIps').textContent = data.bannedIpCount ?? 0;
+    loadExes();
 
     syncSelectOptions('genChannel', (data.bot.channels || []).map(c => [c.id, c.name]), 'Solo base de datos');
     syncSelectOptions('cfgLogChannel', (data.bot.channels || []).map(c => [c.id, c.name]), 'Desactivado / env var');
@@ -1489,24 +1519,117 @@ async function unbanIpDirect(ip){
   await loadData();
 }
 
+function suggestNextVersion(ver){
+  const m = String(ver || '').match(/^(\d+)\.(\d+)\.(\d+)$/);
+  return m ? `${m[1]}.${m[2]}.${parseInt(m[3], 10) + 1}` : '';
+}
+
 async function loadExes(){
   const body = document.getElementById('exeListBody');
-  if(!body) return;
   const r = await fetch('/api/panel/exes', { cache:'no-store' });
   if(r.status === 401){ location.href='/panel'; return; }
-  const list = await r.json();
+  const data = await r.json();
+  const cur = data.current;
+  const list = data.exes || [];
+
+  const mainBadge = document.getElementById('mainExeBadge');
+  const tabBadge = document.getElementById('tabExeBadge');
+  const mainUrl = document.getElementById('mainExeUrl');
+  if(cur){
+    const txt = `Activa: v${cur.version} (${(cur.source || 'r2').toUpperCase()})`;
+    if(mainBadge){ mainBadge.className = 'badge st-active'; mainBadge.textContent = txt; }
+    if(tabBadge){ tabBadge.className = 'badge st-active'; tabBadge.textContent = txt; }
+    if(mainUrl) mainUrl.innerHTML = `<a href='${esc(cur.url)}' target='_blank' rel='noopener noreferrer' style='color:#67e8f9;text-decoration:none'>${esc(cur.url)}</a>`;
+    const next = suggestNextVersion(cur.version);
+    const qv = document.getElementById('quickExeVersion');
+    const tv = document.getElementById('tabExeVersion');
+    if(next && qv && !qv.value) qv.placeholder = 'Sugerida: ' + next;
+    if(next && tv && !tv.value) tv.placeholder = 'Sugerida: ' + next;
+  } else {
+    if(mainBadge){ mainBadge.className = 'badge st-unclaimed'; mainBadge.textContent = 'Sin versión publicada'; }
+    if(tabBadge){ tabBadge.className = 'badge st-unclaimed'; tabBadge.textContent = 'Sin versión'; }
+    if(mainUrl) mainUrl.textContent = '';
+  }
+
+  if(!body) return;
   if(!list.length){
-    body.innerHTML = "<tr><td colspan='6' style='text-align:center;color:#94a3b8;padding:24px'>No hay exes registrados en SQLite.</td></tr>";
+    body.innerHTML = "<tr><td colspan='6' style='text-align:center;color:#94a3b8;padding:24px'>No hay exes registrados en SQLite todavía.</td></tr>";
     return;
   }
-  body.innerHTML = list.map(x => `<tr>
-    <td><b>${esc(x.version || x.Version)}</b></td>
-    <td>${esc(x.fileName || x.FileName || 'senza.exe')}</td>
-    <td class='small'>${Math.round((x.size || x.Size || 0) / 1024)} KB</td>
-    <td><code>${esc((x.sha256 || x.Sha256 || '').slice(0, 16) || 'R2')}</code></td>
-    <td class='small muted'>${fmtDate(x.uploadedAtUtc || x.UploadedAtUtc)}</td>
-    <td><button class='btn-danger btn-xs' onclick="deleteExe('${escJs(x.version || x.Version)}')">Eliminar</button></td>
-  </tr>`).join('');
+  body.innerHTML = list.map(x => {
+    const ver = x.version || '';
+    const isAct = cur && cur.version === ver;
+    const sizeTxt = x.size > 0 ? (Math.round(x.size / 1024) + ' KB (DB)') : (x.downloadUrl ? 'R2 URL' : '—');
+    return `<tr>
+      <td><b>v${esc(ver)}</b> ${isAct ? "<span class='badge st-active'>Activa</span>" : ''}</td>
+      <td>${esc(x.fileName || 'senza.exe')}</td>
+      <td class='small'>${esc(sizeTxt)}</td>
+      <td><code>${esc((x.sha256 || '').slice(0, 16) || 'R2')}</code></td>
+      <td class='small muted'>${fmtDate(x.uploadedAtUtc)}</td>
+      <td>
+        <div class='actions'>
+          ${!isAct ? `<button class='btn-cyan btn-xs' onclick="activateExe('${escJs(ver)}')">Activar</button>` : ''}
+          <button class='btn-danger btn-xs' onclick="deleteExe('${escJs(ver)}')">Eliminar</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+function uploadExeUpdate(verId, fileId, msgId, btnId){
+  const ver = (document.getElementById(verId).value || '').trim();
+  const fileEl = document.getElementById(fileId);
+  const file = fileEl.files && fileEl.files[0];
+  const msg = document.getElementById(msgId);
+  const btn = document.getElementById(btnId);
+
+  if(!ver){ msg.textContent = '⚠ Indica el número de versión (ej: 1.0.8).'; toast('Pon la versión'); return; }
+  if(!file){ msg.textContent = '⚠ Selecciona el archivo .exe.'; toast('Selecciona un .exe'); return; }
+
+  const url = `/api/panel/exes/upload?version=${encodeURIComponent(ver)}&filename=${encodeURIComponent(file.name)}`;
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', url, true);
+  xhr.setRequestHeader('X-CSRF-Token', csrf);
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+  btn.disabled = true;
+  msg.textContent = `Subiendo ${file.name} (${Math.round(file.size / 1024)} KB)... 0%`;
+
+  xhr.upload.onprogress = e => {
+    if(e.lengthComputable){
+      const pct = Math.round((e.loaded / e.total) * 100);
+      msg.textContent = `Subiendo ${file.name}... ${pct}%`;
+    }
+  };
+  xhr.onload = async () => {
+    btn.disabled = false;
+    try{
+      const res = JSON.parse(xhr.responseText || '{}');
+      if(xhr.status >= 200 && xhr.status < 300 && res.ok){
+        msg.textContent = '✅ ' + (res.message || ('Actualizado a v' + ver));
+        toast('Auto-update publicado: v' + ver);
+        fileEl.value = '';
+        await loadExes();
+      } else {
+        msg.textContent = '❌ ' + (res.error || 'Error al subir');
+        toast(res.error || 'Error al subir');
+      }
+    }catch{
+      msg.textContent = '❌ Respuesta inválida del servidor (HTTP ' + xhr.status + ')';
+    }
+  };
+  xhr.onerror = () => {
+    btn.disabled = false;
+    msg.textContent = '❌ Error de red al subir el archivo.';
+  };
+  xhr.send(file);
+}
+
+async function activateExe(ver){
+  const res = await apiPost('/api/panel/exes/activate', { version: ver });
+  if(!res) return;
+  toast(res.ok ? ('Versión activa cambiada a v' + ver) : (res.error || 'Error'));
+  await loadExes();
 }
 
 async function registerExe(){
@@ -1523,6 +1646,7 @@ async function registerExe(){
 }
 
 async function deleteExe(ver){
+  if(!confirm('¿Eliminar la versión v' + ver + '?')) return;
   await apiPost('/api/panel/exes/delete', { version: ver });
   toast('Versión eliminada');
   await loadExes();

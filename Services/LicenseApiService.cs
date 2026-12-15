@@ -432,29 +432,18 @@ namespace NiceTryBot.Services
 
                 if (ctx.Request.HttpMethod == "GET" && path == "/api/version")
                 {
-                    if (_r2.IsConfigured())
+                    var activeInfo = await ResolveCurrentExeVersionAsync(ctx);
+                    if (activeInfo == null)
                     {
-                        var latest = await _r2.GetLatestVersionAsync();
-                        if (latest == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
-                        await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
-                        {
-                            version = latest.Value.version,
-                            url = latest.Value.publicUrl,
-                            sha256 = "",
-                            size = latest.Value.size
-                        }));
+                        await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}");
                         return;
                     }
-                    var cur = _db.GetCurrentAppExe();
-                    if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
-                    var url2 = !string.IsNullOrWhiteSpace(cur.Value.downloadUrl) ? cur.Value.downloadUrl : "/api/exe";
-                    var size2 = cur.Value.bytes != null ? cur.Value.bytes.Length : 0;
                     await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
                     {
-                        version = cur.Value.version,
-                        url = url2,
-                        sha256 = cur.Value.sha256,
-                        size = size2
+                        version = activeInfo.Version,
+                        url = activeInfo.Url,
+                        sha256 = activeInfo.Sha256,
+                        size = activeInfo.Size
                     }));
                     return;
                 }
@@ -486,7 +475,24 @@ namespace NiceTryBot.Services
                 {
                     var session = GetSession(ctx);
                     if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(_db.ListAppExes()));
+                    var current = await ResolveCurrentExeVersionAsync(ctx);
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
+                    {
+                        ok = true,
+                        r2WriteEnabled = _r2.HasS3WriteAccess(),
+                        r2PublicUrl = _r2.PublicBaseUrl,
+                        current,
+                        exes = _db.ListAppExes()
+                    }, CamelCaseJsonOptions));
+                    return;
+                }
+
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/upload")
+                {
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
+                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
+                    await HandleExeUploadAsync(ctx, session);
                     return;
                 }
 
@@ -502,19 +508,52 @@ namespace NiceTryBot.Services
                     var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
                     var filename = doc.RootElement.TryGetProperty("filename", out var fEl) ? (fEl.GetString() ?? "senza.exe").Trim() : "senza.exe";
                     var downloadUrl = doc.RootElement.TryGetProperty("downloadUrl", out var uEl) ? (uEl.GetString() ?? "").Trim() : "";
-                    var size = doc.RootElement.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
+                    var size = doc.RootElement.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sv) ? sv : 0;
 
                     if (string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(downloadUrl))
-                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Missing version or downloadUrl\"}"); return; }
+                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Falta versión o URL\"}"); return; }
 
                     _db.SetAppExeUrl(version, filename, downloadUrl, "", size);
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, downloadUrl }));
+                    bool r2Updated = false;
+                    if (_r2.HasS3WriteAccess())
+                    {
+                        var pub = await _r2.PublishVersionJsonAsync(version, downloadUrl, "", size);
+                        r2Updated = pub.ok;
+                    }
+                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = r2Updated ? "r2" : "db" });
+                    _db.AddVerifyEvent("admin", $"EXE v{version}", "", "", GetClientIp(ctx) ?? "", true, $"Registrado auto-update v{version} -> {downloadUrl}");
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, downloadUrl, r2Updated }));
                     return;
                 }
 
-                if (ctx.Request.HttpMethod == "POST" && path is "/api/panel/exes/presign" or "/api/panel/exes/confirm" or "/api/panel/exes/upload")
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/activate")
                 {
-                    await WriteJsonAsync(ctx.Response, 410, "{\"ok\":false,\"error\":\"Use R2 dashboard to upload\"}");
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
+                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
+                    using var sr = new StreamReader(ctx.Request.InputStream);
+                    var body = await sr.ReadToEndAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
+                    if (string.IsNullOrWhiteSpace(version) || !_db.TouchAppExe(version))
+                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Versión no encontrada\"}"); return; }
+
+                    var cur = _db.GetCurrentAppExe();
+                    bool r2Updated = false;
+                    if (cur != null && !string.IsNullOrWhiteSpace(cur.Value.downloadUrl) && _r2.HasS3WriteAccess())
+                    {
+                        var pub = await _r2.PublishVersionJsonAsync(cur.Value.version, cur.Value.downloadUrl, cur.Value.sha256, 0);
+                        r2Updated = pub.ok;
+                    }
+                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = r2Updated ? "r2" : "db" });
+                    _db.AddVerifyEvent("admin", $"EXE v{version}", "", "", GetClientIp(ctx) ?? "", true, $"Activada versión v{version} para auto-update");
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, r2Updated }));
+                    return;
+                }
+
+                if (ctx.Request.HttpMethod == "POST" && path is "/api/panel/exes/presign" or "/api/panel/exes/confirm")
+                {
+                    await WriteJsonAsync(ctx.Response, 410, "{\"ok\":false,\"error\":\"Usa subida directa en el panel\"}");
                     return;
                 }
 
@@ -528,6 +567,10 @@ namespace NiceTryBot.Services
                     using var doc = JsonDocument.Parse(bodyJson);
                     var version = doc.RootElement.GetProperty("version").GetString() ?? "";
                     var ok = _db.DeleteAppExe(version);
+                    if (ok && _r2.HasS3WriteAccess())
+                    {
+                        _ = _r2.DeleteExeAsync(version);
+                    }
                     await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok }));
                     return;
                 }
@@ -1416,6 +1459,142 @@ namespace NiceTryBot.Services
                 duration = key?.Duration,
                 hwidBound = key?.HWID,
                 claimedByDiscordId = key?.ClaimedByDiscordId.ToString(CultureInfo.InvariantCulture)
+            }, CamelCaseJsonOptions));
+        }
+
+        private sealed record ActiveExeVersionDto(string Version, string Url, string Sha256, long Size, string Source);
+
+        private async Task<ActiveExeVersionDto?> ResolveCurrentExeVersionAsync(HttpListenerContext ctx)
+        {
+            var sourcePref = _db.GetPanelSetting("exe_source") ?? "";
+            var dbCur = _db.GetCurrentAppExe();
+
+            if (!string.Equals(sourcePref, "db", StringComparison.OrdinalIgnoreCase) && _r2.IsConfigured())
+            {
+                var latest = await _r2.GetLatestVersionAsync();
+                if (latest != null)
+                {
+                    return new ActiveExeVersionDto(latest.Value.version, latest.Value.publicUrl, latest.Value.sha256, latest.Value.size, "r2");
+                }
+            }
+
+            if (dbCur != null)
+            {
+                var url = !string.IsNullOrWhiteSpace(dbCur.Value.downloadUrl)
+                    ? dbCur.Value.downloadUrl
+                    : GetPublicBaseUrl(ctx) + "/api/exe";
+                var size = dbCur.Value.bytes != null ? dbCur.Value.bytes.LongLength : 0L;
+                return new ActiveExeVersionDto(dbCur.Value.version, url, dbCur.Value.sha256, size, !string.IsNullOrWhiteSpace(dbCur.Value.downloadUrl) ? "r2-url" : "db");
+            }
+
+            if (string.Equals(sourcePref, "db", StringComparison.OrdinalIgnoreCase) && _r2.IsConfigured())
+            {
+                var latest = await _r2.GetLatestVersionAsync();
+                if (latest != null)
+                {
+                    return new ActiveExeVersionDto(latest.Value.version, latest.Value.publicUrl, latest.Value.sha256, latest.Value.size, "r2");
+                }
+            }
+
+            return null;
+        }
+
+        private async Task HandleExeUploadAsync(HttpListenerContext ctx, PanelSession session)
+        {
+            var version = (ctx.Request.QueryString["version"] ?? "").Trim();
+            var filename = Path.GetFileName((ctx.Request.QueryString["filename"] ?? "").Trim());
+            if (string.IsNullOrWhiteSpace(version))
+            {
+                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Indica la versión (ej: 1.0.8).\"}");
+                return;
+            }
+            if (string.IsNullOrWhiteSpace(filename))
+                filename = $"senza-{version}.exe";
+
+            const int MaxExeBytes = 150 * 1024 * 1024;
+            if (ctx.Request.ContentLength64 > MaxExeBytes)
+            {
+                await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false,\"error\":\"Archivo demasiado grande (máx 150 MB).\"}");
+                return;
+            }
+
+            using var ms = new MemoryStream();
+            var buffer = new byte[81920];
+            int read;
+            while ((read = await ctx.Request.InputStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+            {
+                if (ms.Length + read > MaxExeBytes)
+                {
+                    await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false,\"error\":\"Archivo demasiado grande (máx 150 MB).\"}");
+                    return;
+                }
+                ms.Write(buffer, 0, read);
+            }
+
+            var bytes = ms.ToArray();
+            if (bytes.Length < 1024)
+            {
+                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"El archivo .exe está vacío o es inválido.\"}");
+                return;
+            }
+
+            string storageMode = "db";
+            string finalUrl = GetPublicBaseUrl(ctx) + "/api/exe";
+            string sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+            string r2Warning = "";
+
+            if (_r2.HasS3WriteAccess())
+            {
+                var up = await _r2.UploadExeAndPublishAsync(version, filename, bytes);
+                if (up.ok && !string.IsNullOrWhiteSpace(up.publicUrl))
+                {
+                    _db.SetAppExeUrl(version, filename, up.publicUrl, up.sha256, bytes.LongLength);
+                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = "r2" });
+                    storageMode = "r2";
+                    finalUrl = up.publicUrl;
+                    sha256 = up.sha256;
+                }
+                else
+                {
+                    r2Warning = up.error;
+                    _db.SetAppExe(version, filename, bytes);
+                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = "db" });
+                }
+            }
+            else
+            {
+                _db.SetAppExe(version, filename, bytes);
+                _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = "db" });
+            }
+
+            var creator = !string.IsNullOrWhiteSpace(session.Username) ? session.Username : "Panel";
+            _db.AddVerifyEvent("admin", $"EXE v{version}", "", "", GetClientIp(ctx) ?? "", true,
+                $"Auto-update v{version} ({bytes.Length / 1024} KB) publicado en {storageMode.ToUpperInvariant()} por {creator}");
+
+            var settings = GetConnectorSettingsSnapshot();
+            if (settings.GetValueOrDefault("notify_on_generate") == "true")
+            {
+                _ = DispatchConnectorNoticeAsync(
+                    settings,
+                    $"🚀 Nueva versión publicada: v{version}",
+                    $"**Archivo:** `{filename}` ({bytes.Length / 1024} KB)\n**Modo:** {storageMode.ToUpperInvariant()}\n**Admin:** {creator}\nLos clientes conectados recibirán el auto-update en `/api/version`.",
+                    0x06b6d4);
+            }
+
+            var msg = storageMode == "r2"
+                ? $"v{version} subida a Cloudflare R2 y version.json actualizado para todos."
+                : $"v{version} publicada desde el servidor (/api/exe) para auto-update" + (string.IsNullOrEmpty(r2Warning) ? "." : $" (R2 fallback: {r2Warning}).");
+
+            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
+            {
+                ok = true,
+                version,
+                filename,
+                size = bytes.LongLength,
+                sha256,
+                url = finalUrl,
+                mode = storageMode,
+                message = msg
             }, CamelCaseJsonOptions));
         }
 
