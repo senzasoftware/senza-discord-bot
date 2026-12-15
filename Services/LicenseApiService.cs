@@ -387,131 +387,20 @@ namespace NiceTryBot.Services
 
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/presign")
                 {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
-
-                    if (!_r2.IsConfigured()) { await WriteJsonAsync(ctx.Response, 500, "{\"ok\":false,\"error\":\"R2 not configured\"}"); return; }
-
-                    using var sr = new StreamReader(ctx.Request.InputStream);
-                    var body = await sr.ReadToEndAsync();
-                    using var doc = JsonDocument.Parse(body);
-                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
-                    var filename = doc.RootElement.TryGetProperty("filename", out var fEl) ? (fEl.GetString() ?? "senza.exe").Trim() : "senza.exe";
-
-                    if (string.IsNullOrWhiteSpace(version) || version.Length > 32)
-                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid version\"}"); return; }
-
-                    var (uploadUrl, publicUrl) = await _r2.GeneratePresignedUploadUrl(version, filename);
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, uploadUrl, publicUrl, version }));
+                    await WriteJsonAsync(ctx.Response, 410, "{\"ok\":false,\"error\":\"Use R2 dashboard to upload\"}");
                     return;
                 }
 
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/confirm")
                 {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
-
-                    using var sr = new StreamReader(ctx.Request.InputStream);
-                    var body = await sr.ReadToEndAsync();
-                    using var doc = JsonDocument.Parse(body);
-                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
-                    var filename = doc.RootElement.TryGetProperty("filename", out var fEl) ? (fEl.GetString() ?? "senza.exe").Trim() : "senza.exe";
-                    var publicUrl = doc.RootElement.TryGetProperty("publicUrl", out var uEl) ? (uEl.GetString() ?? "").Trim() : "";
-                    var size = doc.RootElement.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
-
-                    if (string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(publicUrl))
-                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Missing version or url\"}"); return; }
-
-                    // Compute sha256 from R2 (we trust the upload was correct)
-                    // Store URL in DB
-                    _db.SetAppExeUrl(version, filename, publicUrl, "", size);
-                    Console.WriteLine($"[EXE CONFIRM] Version {version} confirmed, URL: {publicUrl}");
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size }));
+                    await WriteJsonAsync(ctx.Response, 410, "{\"ok\":false,\"error\":\"Use R2 dashboard to upload\"}");
                     return;
                 }
 
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/upload")
                 {
-                    try
-                    {
-                        var session = GetSession(ctx);
-                        if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
-                        if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF token\"}"); return; }
-                        
-                        var version = (ctx.Request.Headers["X-Exe-Version"] ?? "").Trim();
-                        var fname = (ctx.Request.Headers["X-Exe-Name"] ?? "").Trim();
-                        
-                        Console.WriteLine($"[EXE UPLOAD] Version: {version}, Filename: {fname}, ContentLength: {ctx.Request.ContentLength64}");
-                        
-                        if (string.IsNullOrWhiteSpace(version) || version.Length > 32)
-                        { 
-                            Console.WriteLine($"[EXE UPLOAD ERROR] Invalid version: {version}");
-                            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid version\"}"); 
-                            return; 
-                        }
-                        
-                        using var ms = new MemoryStream();
-                        Console.WriteLine("[EXE UPLOAD] Reading stream...");
-                        await ctx.Request.InputStream.CopyToAsync(ms);
-                        var bytes = ms.ToArray();
-                        Console.WriteLine($"[EXE UPLOAD] Read {bytes.Length} bytes");
-                        
-                        // Allow up to 500MB
-                        if (bytes.Length < 1024 || bytes.Length > 524288000)
-                        { 
-                            Console.WriteLine($"[EXE UPLOAD ERROR] Invalid size: {bytes.Length}");
-                            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid exe size (must be 1KB-500MB)\"}"); 
-                            return; 
-                        }
-                        
-                        if (string.IsNullOrWhiteSpace(fname)) fname = "senza.exe";
-                        
-                        // Calculate SHA256
-                        string sha256;
-                        using (var sha = System.Security.Cryptography.SHA256.Create())
-                        {
-                            var hash = sha.ComputeHash(bytes);
-                            sha256 = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
-                        }
-                        
-                        // Upload to R2 if configured, otherwise save to DB
-                        if (_r2.IsConfigured())
-                        {
-                            Console.WriteLine($"[EXE UPLOAD] Uploading to R2...");
-                            var downloadUrl = await _r2.UploadExeAsync(version, bytes);
-                            Console.WriteLine($"[EXE UPLOAD] R2 upload successful: {downloadUrl}");
-                            
-                            _db.SetAppExeUrl(version, fname, downloadUrl, sha256, bytes.Length);
-                            Console.WriteLine($"[EXE UPLOAD SUCCESS] Version {version}, {bytes.Length} bytes, URL saved");
-                            
-                            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length, url = downloadUrl }));
-                        }
-                        else
-                        {
-                            Console.WriteLine($"[EXE UPLOAD] R2 not configured, saving to database...");
-                            _db.SetAppExe(version, fname, bytes);
-                            Console.WriteLine($"[EXE UPLOAD SUCCESS] Version {version}, {bytes.Length} bytes");
-                            
-                            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length }));
-                        }
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine($"[EXE UPLOAD EXCEPTION] {ex.GetType().Name}: {ex.Message}");
-                        Console.Error.WriteLine($"[EXE UPLOAD STACK] {ex.StackTrace}");
-                        try 
-                        { 
-                            await WriteJsonAsync(ctx.Response, 500, JsonSerializer.Serialize(new { ok = false, error = $"Upload failed: {ex.Message}" })); 
-                        } 
-                        catch (Exception innerEx) 
-                        { 
-                            Console.Error.WriteLine($"[EXE UPLOAD] Failed to write error response: {innerEx.Message}"); 
-                        }
-                        return;
-                    }
+                    await WriteJsonAsync(ctx.Response, 410, "{\"ok\":false,\"error\":\"Use R2 dashboard to upload\"}");
+                    return;
                 }
 
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/delete")
