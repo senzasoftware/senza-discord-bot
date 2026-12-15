@@ -298,19 +298,31 @@ namespace NiceTryBot.Services
 
                 if (ctx.Request.HttpMethod == "GET" && path == "/api/version")
                 {
+                    // Check R2 directly for latest version
+                    if (_r2.IsConfigured())
+                    {
+                        var latest = await _r2.GetLatestVersionAsync();
+                        if (latest == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
+                        await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
+                        {
+                            version = latest.Value.version,
+                            url = latest.Value.publicUrl,
+                            sha256 = "",
+                            size = latest.Value.size
+                        }));
+                        return;
+                    }
+                    // Fallback to DB
                     var cur = _db.GetCurrentAppExe();
                     if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
-                    
-                    // If we have R2 URL, use it; otherwise fallback to /api/exe
-                    var url = !string.IsNullOrWhiteSpace(cur.Value.downloadUrl) ? cur.Value.downloadUrl : "/api/exe";
-                    var size = cur.Value.bytes != null ? cur.Value.bytes.Length : 0;
-                    
+                    var url2 = !string.IsNullOrWhiteSpace(cur.Value.downloadUrl) ? cur.Value.downloadUrl : "/api/exe";
+                    var size2 = cur.Value.bytes != null ? cur.Value.bytes.Length : 0;
                     await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
                     {
                         version = cur.Value.version,
-                        url = url,
+                        url = url2,
                         sha256 = cur.Value.sha256,
-                        size = size
+                        size = size2
                     }));
                     return;
                 }
