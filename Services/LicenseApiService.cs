@@ -333,22 +333,61 @@ namespace NiceTryBot.Services
 
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/upload")
                 {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    var version = (ctx.Request.Headers["X-Exe-Version"] ?? "").Trim();
-                    var fname = (ctx.Request.Headers["X-Exe-Name"] ?? "").Trim();
-                    if (string.IsNullOrWhiteSpace(version) || version.Length > 32)
-                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid version\"}"); return; }
-                    using var ms = new MemoryStream();
-                    await ctx.Request.InputStream.CopyToAsync(ms);
-                    var bytes = ms.ToArray();
-                    if (bytes.Length < 1024 || bytes.Length > 268435456)
-                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid exe size\"}"); return; }
-                    if (string.IsNullOrWhiteSpace(fname)) fname = "senza.exe";
-                    _db.SetAppExe(version, fname, bytes);
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length }));
-                    return;
+                    try
+                    {
+                        var session = GetSession(ctx);
+                        if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
+                        if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF token\"}"); return; }
+                        
+                        var version = (ctx.Request.Headers["X-Exe-Version"] ?? "").Trim();
+                        var fname = (ctx.Request.Headers["X-Exe-Name"] ?? "").Trim();
+                        
+                        Console.WriteLine($"[EXE UPLOAD] Version: {version}, Filename: {fname}, ContentLength: {ctx.Request.ContentLength64}");
+                        
+                        if (string.IsNullOrWhiteSpace(version) || version.Length > 32)
+                        { 
+                            Console.WriteLine($"[EXE UPLOAD ERROR] Invalid version: {version}");
+                            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid version\"}"); 
+                            return; 
+                        }
+                        
+                        using var ms = new MemoryStream();
+                        Console.WriteLine("[EXE UPLOAD] Reading stream...");
+                        await ctx.Request.InputStream.CopyToAsync(ms);
+                        var bytes = ms.ToArray();
+                        Console.WriteLine($"[EXE UPLOAD] Read {bytes.Length} bytes");
+                        
+                        // Allow up to 500MB (Railway has request size limits, but let's try)
+                        if (bytes.Length < 1024 || bytes.Length > 524288000)
+                        { 
+                            Console.WriteLine($"[EXE UPLOAD ERROR] Invalid size: {bytes.Length}");
+                            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid exe size (must be 1KB-500MB)\"}"); 
+                            return; 
+                        }
+                        
+                        if (string.IsNullOrWhiteSpace(fname)) fname = "senza.exe";
+                        
+                        Console.WriteLine($"[EXE UPLOAD] Saving to database...");
+                        _db.SetAppExe(version, fname, bytes);
+                        Console.WriteLine($"[EXE UPLOAD SUCCESS] Version {version}, {bytes.Length} bytes");
+                        
+                        await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length }));
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[EXE UPLOAD EXCEPTION] {ex.GetType().Name}: {ex.Message}");
+                        Console.Error.WriteLine($"[EXE UPLOAD STACK] {ex.StackTrace}");
+                        try 
+                        { 
+                            await WriteJsonAsync(ctx.Response, 500, JsonSerializer.Serialize(new { ok = false, error = $"Upload failed: {ex.Message}" })); 
+                        } 
+                        catch (Exception innerEx) 
+                        { 
+                            Console.Error.WriteLine($"[EXE UPLOAD] Failed to write error response: {innerEx.Message}"); 
+                        }
+                        return;
+                    }
                 }
 
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/delete")
