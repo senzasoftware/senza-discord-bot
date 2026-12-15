@@ -350,6 +350,29 @@ namespace NiceTryBot.Services
                     return;
                 }
 
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/register")
+                {
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
+                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
+
+                    using var sr = new StreamReader(ctx.Request.InputStream);
+                    var body = await sr.ReadToEndAsync();
+                    using var doc = JsonDocument.Parse(body);
+                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
+                    var filename = doc.RootElement.TryGetProperty("filename", out var fEl) ? (fEl.GetString() ?? "senza.exe").Trim() : "senza.exe";
+                    var downloadUrl = doc.RootElement.TryGetProperty("downloadUrl", out var uEl) ? (uEl.GetString() ?? "").Trim() : "";
+                    var size = doc.RootElement.TryGetProperty("size", out var sEl) ? sEl.GetInt64() : 0;
+
+                    if (string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(downloadUrl))
+                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Missing version or downloadUrl\"}"); return; }
+
+                    _db.SetAppExeUrl(version, filename, downloadUrl, "", size);
+                    Console.WriteLine($"[EXE REGISTER] Version {version} registered manually, URL: {downloadUrl}");
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, downloadUrl }));
+                    return;
+                }
+
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/presign")
                 {
                     var session = GetSession(ctx);
