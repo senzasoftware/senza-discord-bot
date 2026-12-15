@@ -1683,12 +1683,12 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
   <section class='card'>
     <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:12px'>
       <strong style='font-size:15px'>Exes · Auto-update</strong>
-      <small style='color:var(--muted)'>Sube el senza.exe nuevo; los Customers se actualizan solos al abrirlo</small>
+      <small style='color:var(--muted)'>Sube el exe a R2 y registra la URL aquí</small>
     </div>
     <div class='gen-grid'>
-      <div><label class='fld'>Versión (ej: 1.0.3)</label><input id='exeVersion' placeholder='1.0.3'></div>
-      <div><label class='fld'>Archivo .exe</label><input id='exeFile' type='file' accept='.exe'></div>
-      <div><button style='width:100%' onclick='uploadExe()'>+ Subir exe</button></div>
+      <div><label class='fld'>Versión (ej: 1.0.6)</label><input id='exeVersion' placeholder='1.0.6'></div>
+      <div><label class='fld'>URL pública de R2</label><input id='exeUrl' placeholder='https://pub-4aa2e6d0944b47539ffbff41b665fadb.r2.dev/senza-1.0.6.exe'></div>
+      <div><button style='width:100%' onclick='registerExe()'>+ Registrar exe</button></div>
     </div>
     <div id='exeMsg' style='margin-top:10px;font-size:13px;color:var(--muted)'></div>
     <div id='exeList' style='margin-top:12px'></div>
@@ -1823,44 +1823,20 @@ async function loadExes(){
     "</div>").join('');
 }
 
-async function uploadExe(){
+async function registerExe(){
   const msg = document.getElementById('exeMsg');
   const ver = (document.getElementById('exeVersion').value||'').trim();
-  const file = document.getElementById('exeFile').files[0];
-  if(!ver || !file){ msg.textContent = 'Pon versión y selecciona el .exe.'; return; }
-
-  msg.textContent = 'Preparando subida directa a R2...';
-
-  // Step 1: Get presigned URL from server
-  const presignRes = await fetch('/api/panel/exes/presign', {
+  const url = (document.getElementById('exeUrl').value||'').trim();
+  if(!ver || !url){ msg.textContent = 'Pon versión y URL de R2.'; return; }
+  msg.textContent = 'Registrando...';
+  const fname = url.split('/').pop() || 'senza.exe';
+  const r = await fetch('/api/panel/exes/register', {
     method:'POST',
     headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
-    body: JSON.stringify({ version: ver, filename: file.name, size: file.size })
+    body: JSON.stringify({ version: ver, filename: fname, downloadUrl: url, size: 0 })
   });
-  const presignData = await presignRes.json().catch(()=>({ok:false,error:'Bad response'}));
-  if(!presignData.ok){ msg.textContent = 'Error: ' + (presignData.error||'presign failed'); return; }
-
-  msg.textContent = 'Subiendo ' + file.name + ' (' + Math.round(file.size/1024/1024) + ' MB) directo a R2...';
-
-  // Step 2: Upload directly to R2 using presigned URL (bypasses Railway completely)
-  const uploadRes = await fetch(presignData.uploadUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/octet-stream' },
-    body: file
-  });
-
-  if(!uploadRes.ok){ msg.textContent = 'Error subiendo a R2: ' + uploadRes.status; return; }
-
-  msg.textContent = 'Registrando en servidor...';
-
-  // Step 3: Notify server that upload is complete
-  const confirmRes = await fetch('/api/panel/exes/confirm', {
-    method:'POST',
-    headers:{'Content-Type':'application/json','X-CSRF-Token':csrf},
-    body: JSON.stringify({ version: ver, filename: file.name, size: file.size, publicUrl: presignData.publicUrl })
-  });
-  const j = await confirmRes.json().catch(()=>({ok:false,error:'Bad response'}));
-  msg.textContent = j.ok ? ('✓ Subido ' + ver + ' · ' + Math.round(file.size/1024/1024) + ' MB a R2') : ('Error: ' + (j.error||'confirm failed'));
+  const j = await r.json().catch(()=>({ok:false,error:'Bad response'}));
+  msg.textContent = j.ok ? ('✓ Registrado v' + ver + ' → ' + url) : ('Error: ' + (j.error||'failed'));
   if(j.ok) await loadExes();
 }
 
