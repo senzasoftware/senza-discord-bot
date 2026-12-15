@@ -543,6 +543,58 @@ namespace NiceTryBot.Services
                 return Convert.ToHexString(h).ToLowerInvariant();
             }
 
+            // New method: SetAppExeUrl (for R2 storage)
+            public void SetAppExeUrl(string version, string fileName, string downloadUrl, string sha256, long size)
+            {
+                lock (_dbLock)
+                {
+                    var conn = _context.Database.GetDbConnection();
+                    if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                    
+                    // Add DownloadUrl column if it doesn't exist (migration)
+                    using (var checkCmd = conn.CreateCommand())
+                    {
+                        checkCmd.CommandText = "PRAGMA table_info(AppExes)";
+                        bool hasUrlColumn = false;
+                        using (var r = checkCmd.ExecuteReader())
+                        {
+                            while (r.Read())
+                            {
+                                if (r.GetString(1) == "DownloadUrl")
+                                {
+                                    hasUrlColumn = true;
+                                    break;
+                                }
+                            }
+                        }
+                        
+                        if (!hasUrlColumn)
+                        {
+                            using (var alterCmd = conn.CreateCommand())
+                            {
+                                alterCmd.CommandText = "ALTER TABLE AppExes ADD COLUMN DownloadUrl TEXT";
+                                alterCmd.ExecuteNonQuery();
+                                Console.WriteLine("[DB] Added DownloadUrl column to AppExes table");
+                            }
+                        }
+                    }
+                    
+                    using var cmd = conn.CreateCommand();
+                    cmd.CommandText = @"
+                        INSERT INTO AppExes (Version, FileName, Sha256, Bytes, DownloadUrl, UploadedAtUtc)
+                        VALUES ($v, $f, $h, NULL, $url, $t)
+                        ON CONFLICT(Version) DO UPDATE SET
+                            FileName=excluded.FileName, Sha256=excluded.Sha256,
+                            DownloadUrl=excluded.DownloadUrl, UploadedAtUtc=excluded.UploadedAtUtc;";
+                    var pv = cmd.CreateParameter(); pv.ParameterName = "$v"; pv.Value = version; cmd.Parameters.Add(pv);
+                    var pf = cmd.CreateParameter(); pf.ParameterName = "$f"; pf.Value = fileName; cmd.Parameters.Add(pf);
+                    var ph = cmd.CreateParameter(); ph.ParameterName = "$h"; ph.Value = sha256; cmd.Parameters.Add(ph);
+                    var purl = cmd.CreateParameter(); purl.ParameterName = "$url"; purl.Value = downloadUrl; cmd.Parameters.Add(purl);
+                    var pt = cmd.CreateParameter(); pt.ParameterName = "$t"; pt.Value = DateTime.UtcNow.ToString("o"); cmd.Parameters.Add(pt);
+                    cmd.ExecuteNonQuery();
+                }
+            }
+
             public void SetAppExe(string version, string fileName, byte[] bytes)
             {
                 lock (_dbLock)
@@ -588,17 +640,21 @@ namespace NiceTryBot.Services
                 }
             }
 
-            public (string version, string sha256, string fileName, byte[] bytes)? GetCurrentAppExe()
+            public (string version, string sha256, string fileName, byte[]? bytes, string? downloadUrl)? GetCurrentAppExe()
             {
                 lock (_dbLock)
                 {
                     var conn = _context.Database.GetDbConnection();
                     if (conn.State != System.Data.ConnectionState.Open) conn.Open();
                     using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"SELECT Version, Sha256, FileName, Bytes FROM AppExes ORDER BY UploadedAtUtc DESC LIMIT 1;";
+                    cmd.CommandText = @"SELECT Version, Sha256, FileName, Bytes, DownloadUrl FROM AppExes ORDER BY UploadedAtUtc DESC LIMIT 1;";
                     using var r = cmd.ExecuteReader();
                     if (!r.Read()) return null;
-                    return (r.GetString(0), r.GetString(1), r.GetString(2), (byte[])r[3]);
+                    
+                    byte[]? bytes = r.IsDBNull(3) ? null : (byte[])r[3];
+                    string? downloadUrl = r.IsDBNull(4) ? null : r.GetString(4);
+                    
+                    return (r.GetString(0), r.GetString(1), r.GetString(2), bytes, downloadUrl);
                 }
             }
 

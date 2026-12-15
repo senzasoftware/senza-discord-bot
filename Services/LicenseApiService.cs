@@ -26,6 +26,7 @@ namespace NiceTryBot.Services
         private readonly KeyService _keyService;
         private readonly DatabaseService _db;
         private readonly DiscordSocketClient _client;
+        private readonly R2StorageService _r2;
         private readonly HashSet<ulong> _allowedDiscordIds;
         private readonly Dictionary<string, byte[]> _passwordHashes = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, PanelSession> _sessions = new();
@@ -66,6 +67,7 @@ namespace NiceTryBot.Services
             _keyService = keyService;
             _db = db;
             _client = client;
+            _r2 = new R2StorageService();
             _allowedDiscordIds = LoadAllowedDiscordIds();
 
             AddCredential(1);
@@ -298,12 +300,17 @@ namespace NiceTryBot.Services
                 {
                     var cur = _db.GetCurrentAppExe();
                     if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
+                    
+                    // If we have R2 URL, use it; otherwise fallback to /api/exe
+                    var url = !string.IsNullOrWhiteSpace(cur.Value.downloadUrl) ? cur.Value.downloadUrl : "/api/exe";
+                    var size = cur.Value.bytes != null ? cur.Value.bytes.Length : 0;
+                    
                     await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
                     {
                         version = cur.Value.version,
-                        url = "/api/exe",
+                        url = url,
                         sha256 = cur.Value.sha256,
-                        size = cur.Value.bytes.Length
+                        size = size
                     }));
                     return;
                 }
@@ -312,6 +319,18 @@ namespace NiceTryBot.Services
                 {
                     var cur = _db.GetCurrentAppExe();
                     if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
+                    
+                    // If we have R2 URL, redirect to it
+                    if (!string.IsNullOrWhiteSpace(cur.Value.downloadUrl))
+                    {
+                        ctx.Response.StatusCode = 302;
+                        ctx.Response.Headers["Location"] = cur.Value.downloadUrl;
+                        ctx.Response.Close();
+                        return;
+                    }
+                    
+                    // Fallback: serve from DB
+                    if (cur.Value.bytes == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"Exe not found\"}"); return; }
                     var bytes = cur.Value.bytes;
                     ctx.Response.StatusCode = 200;
                     ctx.Response.ContentType = "application/octet-stream";
@@ -357,7 +376,7 @@ namespace NiceTryBot.Services
                         var bytes = ms.ToArray();
                         Console.WriteLine($"[EXE UPLOAD] Read {bytes.Length} bytes");
                         
-                        // Allow up to 500MB (Railway has request size limits, but let's try)
+                        // Allow up to 500MB
                         if (bytes.Length < 1024 || bytes.Length > 524288000)
                         { 
                             Console.WriteLine($"[EXE UPLOAD ERROR] Invalid size: {bytes.Length}");
@@ -367,11 +386,34 @@ namespace NiceTryBot.Services
                         
                         if (string.IsNullOrWhiteSpace(fname)) fname = "senza.exe";
                         
-                        Console.WriteLine($"[EXE UPLOAD] Saving to database...");
-                        _db.SetAppExe(version, fname, bytes);
-                        Console.WriteLine($"[EXE UPLOAD SUCCESS] Version {version}, {bytes.Length} bytes");
+                        // Calculate SHA256
+                        string sha256;
+                        using (var sha = System.Security.Cryptography.SHA256.Create())
+                        {
+                            var hash = sha.ComputeHash(bytes);
+                            sha256 = BitConverter.ToString(hash).Replace("-", "").ToLowerInvariant();
+                        }
                         
-                        await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length }));
+                        // Upload to R2 if configured, otherwise save to DB
+                        if (_r2.IsConfigured())
+                        {
+                            Console.WriteLine($"[EXE UPLOAD] Uploading to R2...");
+                            var downloadUrl = await _r2.UploadExeAsync(version, bytes);
+                            Console.WriteLine($"[EXE UPLOAD] R2 upload successful: {downloadUrl}");
+                            
+                            _db.SetAppExeUrl(version, fname, downloadUrl, sha256, bytes.Length);
+                            Console.WriteLine($"[EXE UPLOAD SUCCESS] Version {version}, {bytes.Length} bytes, URL saved");
+                            
+                            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length, url = downloadUrl }));
+                        }
+                        else
+                        {
+                            Console.WriteLine($"[EXE UPLOAD] R2 not configured, saving to database...");
+                            _db.SetAppExe(version, fname, bytes);
+                            Console.WriteLine($"[EXE UPLOAD SUCCESS] Version {version}, {bytes.Length} bytes");
+                            
+                            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length }));
+                        }
                         return;
                     }
                     catch (Exception ex)
