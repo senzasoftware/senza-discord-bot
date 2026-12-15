@@ -75,11 +75,32 @@ namespace NiceTryBot.Services
                 );");
 
             _context.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS PanelSettings (
+                    SettingKey TEXT PRIMARY KEY,
+                    SettingValue TEXT NOT NULL DEFAULT '',
+                    UpdatedAtUtc TEXT NOT NULL
+                );");
+
+            _context.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS VerifyEvents (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    TimestampUtc TEXT NOT NULL,
+                    EventType TEXT NOT NULL,
+                    KeyCode TEXT NOT NULL,
+                    Product TEXT NOT NULL,
+                    Hwid TEXT NOT NULL,
+                    Ip TEXT NOT NULL,
+                    Success INTEGER NOT NULL,
+                    Message TEXT NOT NULL
+                );");
+
+            _context.Database.ExecuteSqlRaw(@"
                 CREATE TABLE IF NOT EXISTS AppExes (
                     Version TEXT PRIMARY KEY,
                     FileName TEXT NOT NULL DEFAULT 'senza.exe',
                     Sha256 TEXT NOT NULL DEFAULT '',
-                    Bytes BLOB NOT NULL,
+                    Bytes BLOB NULL,
+                    DownloadUrl TEXT NULL,
                     UploadedAtUtc TEXT NOT NULL
                 );");
 
@@ -503,6 +524,162 @@ namespace NiceTryBot.Services
             return result;
         }
 
+        public sealed record BannedIpRow(string Ip, string Reason, string BannedAtUtc);
+        public sealed record VerifyEventRow(long Id, string TimestampUtc, string EventType, string KeyCode, string Product, string Hwid, string Ip, bool Success, string Message);
+
+        public List<BannedIpRow> GetBannedIpDetails()
+        {
+            var result = new List<BannedIpRow>();
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Ip, Reason, BannedAtUtc FROM BannedIps ORDER BY BannedAtUtc DESC;";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    result.Add(new BannedIpRow(
+                        reader.IsDBNull(0) ? "" : reader.GetString(0),
+                        reader.IsDBNull(1) ? "" : reader.GetString(1),
+                        reader.IsDBNull(2) ? "" : reader.GetString(2)));
+                }
+            }
+            return result;
+        }
+
+        public Dictionary<string, string> GetAllPanelSettings()
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT SettingKey, SettingValue FROM PanelSettings;";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    if (!reader.IsDBNull(0))
+                        result[reader.GetString(0)] = reader.IsDBNull(1) ? "" : reader.GetString(1);
+                }
+            }
+            return result;
+        }
+
+        public string? GetPanelSetting(string key)
+        {
+            if (string.IsNullOrWhiteSpace(key)) return null;
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT SettingValue FROM PanelSettings WHERE SettingKey = @k;";
+                var p = cmd.CreateParameter();
+                p.ParameterName = "@k";
+                p.Value = key.Trim();
+                cmd.Parameters.Add(p);
+                var val = cmd.ExecuteScalar();
+                return val == null || val == DBNull.Value ? null : Convert.ToString(val);
+            }
+        }
+
+        public void SetPanelSettings(Dictionary<string, string> settings)
+        {
+            if (settings.Count == 0) return;
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var tx = conn.BeginTransaction();
+                var now = DateTime.UtcNow.ToString("O");
+                foreach (var kv in settings)
+                {
+                    using var cmd = conn.CreateCommand();
+                    cmd.Transaction = tx;
+                    cmd.CommandText = "INSERT OR REPLACE INTO PanelSettings (SettingKey, SettingValue, UpdatedAtUtc) VALUES (@k, @v, @t);";
+                    void AddP(string name, object val)
+                    {
+                        var p = cmd.CreateParameter();
+                        p.ParameterName = name;
+                        p.Value = val;
+                        cmd.Parameters.Add(p);
+                    }
+                    AddP("@k", kv.Key.Trim());
+                    AddP("@v", kv.Value ?? string.Empty);
+                    AddP("@t", now);
+                    cmd.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
+        }
+
+        public void AddVerifyEvent(string eventType, string keyCode, string product, string hwid, string ip, bool success, string message)
+        {
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using (var cmd = conn.CreateCommand())
+                {
+                    cmd.CommandText = @"
+                        INSERT INTO VerifyEvents (TimestampUtc, EventType, KeyCode, Product, Hwid, Ip, Success, Message)
+                        VALUES (@ts, @et, @kc, @pr, @hw, @ip, @ok, @msg);";
+                    void AddP(string name, object val)
+                    {
+                        var p = cmd.CreateParameter();
+                        p.ParameterName = name;
+                        p.Value = val;
+                        cmd.Parameters.Add(p);
+                    }
+                    AddP("@ts", DateTime.UtcNow.ToString("O"));
+                    AddP("@et", eventType ?? "verify");
+                    AddP("@kc", keyCode ?? "");
+                    AddP("@pr", product ?? "");
+                    AddP("@hw", hwid ?? "");
+                    AddP("@ip", ip ?? "");
+                    AddP("@ok", success ? 1 : 0);
+                    AddP("@msg", message ?? "");
+                    cmd.ExecuteNonQuery();
+                }
+
+                using (var trimCmd = conn.CreateCommand())
+                {
+                    trimCmd.CommandText = "DELETE FROM VerifyEvents WHERE Id NOT IN (SELECT Id FROM VerifyEvents ORDER BY Id DESC LIMIT 400);";
+                    trimCmd.ExecuteNonQuery();
+                }
+            }
+        }
+
+        public List<VerifyEventRow> GetRecentVerifyEvents(int limit = 100)
+        {
+            limit = Math.Clamp(limit, 1, 400);
+            var list = new List<VerifyEventRow>();
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = $"SELECT Id, TimestampUtc, EventType, KeyCode, Product, Hwid, Ip, Success, Message FROM VerifyEvents ORDER BY Id DESC LIMIT {limit};";
+                using var reader = cmd.ExecuteReader();
+                while (reader.Read())
+                {
+                    list.Add(new VerifyEventRow(
+                        reader.GetInt64(0),
+                        reader.IsDBNull(1) ? "" : reader.GetString(1),
+                        reader.IsDBNull(2) ? "" : reader.GetString(2),
+                        reader.IsDBNull(3) ? "" : reader.GetString(3),
+                        reader.IsDBNull(4) ? "" : reader.GetString(4),
+                        reader.IsDBNull(5) ? "" : reader.GetString(5),
+                        reader.IsDBNull(6) ? "" : reader.GetString(6),
+                        !reader.IsDBNull(7) && reader.GetInt64(7) != 0,
+                        reader.IsDBNull(8) ? "" : reader.GetString(8)));
+                }
+            }
+            return list;
+        }
+
         public byte[] ExportDatabaseSnapshotBytes()
         {
             lock (_dbLock)
@@ -528,147 +705,153 @@ namespace NiceTryBot.Services
         }
 
         public sealed class AppExeInfo
-            {
-                public string Version { get; set; } = "";
-                public string FileName { get; set; } = "";
-                public string Sha256 { get; set; } = "";
-                public long Size { get; set; }
-                public string UploadedAtUtc { get; set; } = "";
-            }
+        {
+            public string Version { get; set; } = "";
+            public string FileName { get; set; } = "";
+            public string Sha256 { get; set; } = "";
+            public long Size { get; set; }
+            public string UploadedAtUtc { get; set; } = "";
+        }
 
-            private static string Sha256Hex(byte[] bytes)
-            {
-                using var sha = System.Security.Cryptography.SHA256.Create();
-                var h = sha.ComputeHash(bytes);
-                return Convert.ToHexString(h).ToLowerInvariant();
-            }
+        private static string Sha256Hex(byte[] bytes)
+        {
+            using var sha = System.Security.Cryptography.SHA256.Create();
+            var h = sha.ComputeHash(bytes);
+            return Convert.ToHexString(h).ToLowerInvariant();
+        }
 
-            // New method: SetAppExeUrl (for R2 storage)
-            public void SetAppExeUrl(string version, string fileName, string downloadUrl, string sha256, long size)
+        public void SetAppExeUrl(string version, string fileName, string downloadUrl, string sha256, long size)
+        {
+            lock (_dbLock)
             {
-                lock (_dbLock)
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+
+                using (var checkCmd = conn.CreateCommand())
                 {
-                    var conn = _context.Database.GetDbConnection();
-                    if (conn.State != System.Data.ConnectionState.Open) conn.Open();
-                    
-                    // Add DownloadUrl column if it doesn't exist (migration)
-                    using (var checkCmd = conn.CreateCommand())
+                    checkCmd.CommandText = "PRAGMA table_info(AppExes)";
+                    bool hasUrlColumn = false;
+                    using (var r = checkCmd.ExecuteReader())
                     {
-                        checkCmd.CommandText = "PRAGMA table_info(AppExes)";
-                        bool hasUrlColumn = false;
-                        using (var r = checkCmd.ExecuteReader())
+                        while (r.Read())
                         {
-                            while (r.Read())
-                            {
-                                if (r.GetString(1) == "DownloadUrl")
-                                {
-                                    hasUrlColumn = true;
-                                    break;
-                                }
-                            }
-                        }
-                        
-                        if (!hasUrlColumn)
-                        {
-                            using (var alterCmd = conn.CreateCommand())
-                            {
-                                alterCmd.CommandText = "ALTER TABLE AppExes ADD COLUMN DownloadUrl TEXT";
-                                alterCmd.ExecuteNonQuery();
-                                Console.WriteLine("[DB] Added DownloadUrl column to AppExes table");
-                            }
+                            if (r.GetString(1) == "DownloadUrl") { hasUrlColumn = true; break; }
                         }
                     }
-                    
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"
-                        INSERT INTO AppExes (Version, FileName, Sha256, Bytes, DownloadUrl, UploadedAtUtc)
-                        VALUES ($v, $f, $h, NULL, $url, $t)
-                        ON CONFLICT(Version) DO UPDATE SET
-                            FileName=excluded.FileName, Sha256=excluded.Sha256,
-                            DownloadUrl=excluded.DownloadUrl, UploadedAtUtc=excluded.UploadedAtUtc;";
-                    var pv = cmd.CreateParameter(); pv.ParameterName = "$v"; pv.Value = version; cmd.Parameters.Add(pv);
-                    var pf = cmd.CreateParameter(); pf.ParameterName = "$f"; pf.Value = fileName; cmd.Parameters.Add(pf);
-                    var ph = cmd.CreateParameter(); ph.ParameterName = "$h"; ph.Value = sha256; cmd.Parameters.Add(ph);
-                    var purl = cmd.CreateParameter(); purl.ParameterName = "$url"; purl.Value = downloadUrl; cmd.Parameters.Add(purl);
-                    var pt = cmd.CreateParameter(); pt.ParameterName = "$t"; pt.Value = DateTime.UtcNow.ToString("o"); cmd.Parameters.Add(pt);
-                    cmd.ExecuteNonQuery();
+                    if (!hasUrlColumn)
+                    {
+                        using var alterCmd = conn.CreateCommand();
+                        alterCmd.CommandText = "ALTER TABLE AppExes ADD COLUMN DownloadUrl TEXT";
+                        alterCmd.ExecuteNonQuery();
+                    }
                 }
-            }
 
-            public void SetAppExe(string version, string fileName, byte[] bytes)
-            {
-                lock (_dbLock)
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    INSERT INTO AppExes (Version, FileName, Sha256, Bytes, DownloadUrl, UploadedAtUtc)
+                    VALUES ($v, $f, $h, NULL, $url, $t)
+                    ON CONFLICT(Version) DO UPDATE SET
+                        FileName=excluded.FileName, Sha256=excluded.Sha256,
+                        DownloadUrl=excluded.DownloadUrl, UploadedAtUtc=excluded.UploadedAtUtc;";
+                void AddP(string n, object val)
                 {
-                    var conn = _context.Database.GetDbConnection();
-                    if (conn.State != System.Data.ConnectionState.Open) conn.Open();
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"
-                        INSERT INTO AppExes (Version, FileName, Sha256, Bytes, UploadedAtUtc)
-                        VALUES ($v, $f, $h, $b, $t)
-                        ON CONFLICT(Version) DO UPDATE SET
-                            FileName=excluded.FileName, Sha256=excluded.Sha256,
-                            Bytes=excluded.Bytes, UploadedAtUtc=excluded.UploadedAtUtc;";
-                    var pv = cmd.CreateParameter(); pv.ParameterName = "$v"; pv.Value = version; cmd.Parameters.Add(pv);
-                    var pf = cmd.CreateParameter(); pf.ParameterName = "$f"; pf.Value = fileName; cmd.Parameters.Add(pf);
-                    var ph = cmd.CreateParameter(); ph.ParameterName = "$h"; ph.Value = Sha256Hex(bytes); cmd.Parameters.Add(ph);
-                    var pb = cmd.CreateParameter(); pb.ParameterName = "$b"; pb.Value = bytes; cmd.Parameters.Add(pb);
-                    var pt = cmd.CreateParameter(); pt.ParameterName = "$t"; pt.Value = DateTime.UtcNow.ToString("o"); cmd.Parameters.Add(pt);
-                    cmd.ExecuteNonQuery();
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = n;
+                    p.Value = val;
+                    cmd.Parameters.Add(p);
                 }
+                AddP("$v", version);
+                AddP("$f", fileName);
+                AddP("$h", sha256);
+                AddP("$url", downloadUrl);
+                AddP("$t", DateTime.UtcNow.ToString("o"));
+                cmd.ExecuteNonQuery();
             }
+        }
 
-            public List<AppExeInfo> ListAppExes()
+        public void SetAppExe(string version, string fileName, byte[] bytes)
+        {
+            lock (_dbLock)
             {
-                lock (_dbLock)
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"
+                    INSERT INTO AppExes (Version, FileName, Sha256, Bytes, UploadedAtUtc)
+                    VALUES ($v, $f, $h, $b, $t)
+                    ON CONFLICT(Version) DO UPDATE SET
+                        FileName=excluded.FileName, Sha256=excluded.Sha256,
+                        Bytes=excluded.Bytes, UploadedAtUtc=excluded.UploadedAtUtc;";
+                void AddP(string n, object val)
                 {
-                    var list = new List<AppExeInfo>();
-                    var conn = _context.Database.GetDbConnection();
-                    if (conn.State != System.Data.ConnectionState.Open) conn.Open();
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"SELECT Version, FileName, Sha256, length(Bytes), UploadedAtUtc FROM AppExes ORDER BY UploadedAtUtc DESC;";
-                    using var r = cmd.ExecuteReader();
-                    while (r.Read())
-                        list.Add(new AppExeInfo
-                        {
-                            Version = r.GetString(0),
-                            FileName = r.GetString(1),
-                            Sha256 = r.GetString(2),
-                            Size = r.GetInt64(3),
-                            UploadedAtUtc = r.GetString(4)
-                        });
-                    return list;
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = n;
+                    p.Value = val;
+                    cmd.Parameters.Add(p);
                 }
+                AddP("$v", version);
+                AddP("$f", fileName);
+                AddP("$h", Sha256Hex(bytes));
+                AddP("$b", bytes);
+                AddP("$t", DateTime.UtcNow.ToString("o"));
+                cmd.ExecuteNonQuery();
             }
+        }
 
-            public (string version, string sha256, string fileName, byte[]? bytes, string? downloadUrl)? GetCurrentAppExe()
+        public List<AppExeInfo> ListAppExes()
+        {
+            lock (_dbLock)
             {
-                lock (_dbLock)
+                var list = new List<AppExeInfo>();
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"SELECT Version, FileName, Sha256, COALESCE(length(Bytes), 0), UploadedAtUtc FROM AppExes ORDER BY UploadedAtUtc DESC;";
+                using var r = cmd.ExecuteReader();
+                while (r.Read())
                 {
-                    var conn = _context.Database.GetDbConnection();
-                    if (conn.State != System.Data.ConnectionState.Open) conn.Open();
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"SELECT Version, Sha256, FileName, Bytes, DownloadUrl FROM AppExes ORDER BY UploadedAtUtc DESC LIMIT 1;";
-                    using var r = cmd.ExecuteReader();
-                    if (!r.Read()) return null;
-                    
-                    byte[]? bytes = r.IsDBNull(3) ? null : (byte[])r[3];
-                    string? downloadUrl = r.IsDBNull(4) ? null : r.GetString(4);
-                    
-                    return (r.GetString(0), r.GetString(1), r.GetString(2), bytes, downloadUrl);
+                    list.Add(new AppExeInfo
+                    {
+                        Version = r.IsDBNull(0) ? "" : r.GetString(0),
+                        FileName = r.IsDBNull(1) ? "" : r.GetString(1),
+                        Sha256 = r.IsDBNull(2) ? "" : r.GetString(2),
+                        Size = r.IsDBNull(3) ? 0L : r.GetInt64(3),
+                        UploadedAtUtc = r.IsDBNull(4) ? "" : r.GetString(4)
+                    });
                 }
+                return list;
             }
+        }
 
-            public bool DeleteAppExe(string version)
+        public (string version, string sha256, string fileName, byte[]? bytes, string? downloadUrl)? GetCurrentAppExe()
+        {
+            lock (_dbLock)
             {
-                lock (_dbLock)
-                {
-                    var conn = _context.Database.GetDbConnection();
-                    if (conn.State != System.Data.ConnectionState.Open) conn.Open();
-                    using var cmd = conn.CreateCommand();
-                    cmd.CommandText = @"DELETE FROM AppExes WHERE Version=$v;";
-                    var pv = cmd.CreateParameter(); pv.ParameterName = "$v"; pv.Value = version; cmd.Parameters.Add(pv);
-                    return cmd.ExecuteNonQuery() > 0;
-                }
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"SELECT Version, Sha256, FileName, Bytes, DownloadUrl FROM AppExes ORDER BY UploadedAtUtc DESC LIMIT 1;";
+                using var r = cmd.ExecuteReader();
+                if (!r.Read()) return null;
+
+                byte[]? bytes = r.IsDBNull(3) ? null : (byte[])r[3];
+                string? downloadUrl = r.IsDBNull(4) ? null : r.GetString(4);
+
+                return (r.GetString(0), r.GetString(1), r.GetString(2), bytes, downloadUrl);
             }
+        }
+
+        public bool DeleteAppExe(string version)
+        {
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = @"DELETE FROM AppExes WHERE Version=$v;";
+                var pv = cmd.CreateParameter(); pv.ParameterName = "$v"; pv.Value = version; cmd.Parameters.Add(pv);
+                return cmd.ExecuteNonQuery() > 0;
+            }
+        }
     }
 }

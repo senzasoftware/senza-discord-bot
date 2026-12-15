@@ -64,6 +64,7 @@ namespace NiceTryBot
                 .AddSingleton(_commands)
                 .AddSingleton<KeyService>()
                 .AddSingleton<DatabaseService>()
+                .AddSingleton<GeoIpService>()
                 .AddSingleton<LicenseApiService>()
                 .AddSingleton<WelcomeService>()
                 .BuildServiceProvider();
