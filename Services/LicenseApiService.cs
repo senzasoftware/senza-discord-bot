@@ -151,6 +151,24 @@ namespace NiceTryBot.Services
             });
         }
 
+        private static bool IsPlainVersion(string? s)
+        {
+            if (string.IsNullOrWhiteSpace(s) || s.Length > 24) return false;
+            int dots = 0;
+            foreach (char c in s)
+            {
+                if (c == '.') dots++;
+                else if (c < '0' || c > '9') return false;
+            }
+            return dots == 2;
+        }
+
+        private static bool IsSha256(string? s)
+        {
+            return s != null && s.Length == 64 && s.All(c =>
+                (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+        }
+
         private async Task HandleRequestAsync(HttpListenerContext ctx)
         {
             try
@@ -297,7 +315,12 @@ namespace NiceTryBot.Services
                 if (ctx.Request.HttpMethod == "GET" && path == "/api/version")
                 {
                     var cur = _db.GetCurrentAppExe();
-                    if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
+                    /* Ignore broken/fake uploads (e.g. version "undefined" or a
+                     * malformed hash) so they can never trigger a client update. */
+                    if (cur == null || !IsPlainVersion(cur.Value.version) ||
+                        !IsSha256(cur.Value.sha256) || cur.Value.bytes.Length < 1024 * 1024 ||
+                        !cur.Value.fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No valid exe uploaded\"}"); return; }
                     await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
                     {
                         version = cur.Value.version,
@@ -344,7 +367,7 @@ namespace NiceTryBot.Services
                         
                         Console.WriteLine($"[EXE UPLOAD] Version: {version}, Filename: {fname}, ContentLength: {ctx.Request.ContentLength64}");
                         
-                        if (string.IsNullOrWhiteSpace(version) || version.Length > 32)
+                        if (!IsPlainVersion(version))
                         { 
                             Console.WriteLine($"[EXE UPLOAD ERROR] Invalid version: {version}");
                             await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid version\"}"); 
