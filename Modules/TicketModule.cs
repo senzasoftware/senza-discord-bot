@@ -68,6 +68,36 @@ namespace NiceTryBot.Modules
             _db = db;
         }
 
+        /* Tickets created before the Trial Support role existed kept the old
+         * permission overwrites. Re-apply the role on every open ticket at boot
+         * so existing threads become visible to trial support too. */
+        internal static async Task SyncTrialSupportOverwritesAsync(DiscordSocketClient client, DatabaseService db)
+        {
+            int applied = 0;
+            foreach (var t in db.GetAllTickets().Where(x => x.IsOpen))
+            {
+                try
+                {
+                    var guild = client.GetGuild(t.GuildId);
+                    var role = guild?.GetRole(BotPermissions.TrialSupportRoleId);
+                    var channel = guild?.GetTextChannel(t.ChannelId);
+                    if (role == null || channel == null) continue;
+                    await channel.AddPermissionOverwriteAsync(role, new OverwritePermissions(
+                        viewChannel: PermValue.Allow,
+                        sendMessages: PermValue.Allow,
+                        attachFiles: PermValue.Allow,
+                        readMessageHistory: PermValue.Allow,
+                        manageMessages: PermValue.Allow));
+                    applied++;
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"trial support overwrite {t.ChannelId}: {ex.Message}");
+                }
+            }
+            Console.WriteLine($"Trial Support overwrites applied to {applied} open tickets.");
+        }
+
         internal static Embed BuildPanelEmbed()
         {
             return new EmbedBuilder()
@@ -381,7 +411,7 @@ namespace NiceTryBot.Modules
                         $"Welcome <@{Context.User.Id}>! Please explain your request below and our team will assist you shortly.\n\n" +
                         "━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n" +
                         $"¡Bienvenido <@{Context.User.Id}>! Explica tu consulta abajo y nuestro equipo te atenderá en breve.\n\n" +
-                        $"Staff: {OwnerMention(Context.Guild)}"
+                        $"Staff: {OwnerMention(Context.Guild)} · Trial Support: <@&{BotPermissions.TrialSupportRoleId}>"
                     )
                     .WithColor(new Color(0x89, 0x2B, 0xE2))
                     .WithFooter($"User ID: {Context.User.Id}")
@@ -393,7 +423,7 @@ namespace NiceTryBot.Modules
                     .Build();
 
                 await created.SendMessageAsync(
-                    text: $"<@{Context.User.Id}> {OwnerMention(Context.Guild)}",
+                    text: $"<@{Context.User.Id}> {OwnerMention(Context.Guild)} <@&{BotPermissions.TrialSupportRoleId}>",
                     embed: welcomeEmbed,
                     components: ticketBtns
                 );

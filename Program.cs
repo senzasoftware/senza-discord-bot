@@ -144,6 +144,16 @@ namespace NiceTryBot
                 await LogAsync(new LogMessage(LogSeverity.Error, "Ready", "Error registering interactions", ex));
             }
 
+            try
+            {
+                var db = _services.GetRequiredService<DatabaseService>();
+                await Modules.TicketInteractionModule.SyncTrialSupportOverwritesAsync(_client, db);
+            }
+            catch (Exception ex)
+            {
+                await LogAsync(new LogMessage(LogSeverity.Error, "Ready", "Error syncing ticket overwrites", ex));
+            }
+
             await LogAsync(new LogMessage(LogSeverity.Info, "Bot", "Senza Support Bot listo."));
         }
 
