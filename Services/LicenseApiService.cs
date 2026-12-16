@@ -350,7 +350,15 @@ namespace NiceTryBot.Services
                 {
                     var session = GetSession(ctx);
                     if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(_db.ListAppExes()));
+                    var exes = _db.ListAppExes().Select(x => new
+                    {
+                        version = x.Version,
+                        fileName = x.FileName,
+                        sha256 = x.Sha256,
+                        size = x.Size,
+                        uploadedAtUtc = x.UploadedAtUtc
+                    });
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(exes));
                     return;
                 }
 
