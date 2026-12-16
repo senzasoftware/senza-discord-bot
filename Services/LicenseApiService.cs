@@ -19,7 +19,6 @@ namespace NiceTryBot.Services
 {
     public class LicenseApiService
     {
-        private const ulong DefaultCustomerRoleId = 1571134904618717244UL;
         private static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(24);
         private static readonly TimeSpan UserCacheLifetime = TimeSpan.FromMinutes(10);
         private static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
@@ -27,8 +26,6 @@ namespace NiceTryBot.Services
         private readonly KeyService _keyService;
         private readonly DatabaseService _db;
         private readonly DiscordSocketClient _client;
-        private readonly GeoIpService _geoIp;
-        private readonly R2StorageService _r2;
         private readonly HashSet<ulong> _allowedDiscordIds;
         private readonly Dictionary<string, byte[]> _passwordHashes = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, PanelSession> _sessions = new();
@@ -64,13 +61,11 @@ namespace NiceTryBot.Services
 
         private sealed record RoleSummary(string Id, string Name, string Color);
 
-        public LicenseApiService(KeyService keyService, DatabaseService db, DiscordSocketClient client, GeoIpService geoIp)
+        public LicenseApiService(KeyService keyService, DatabaseService db, DiscordSocketClient client)
         {
             _keyService = keyService;
             _db = db;
             _client = client;
-            _geoIp = geoIp;
-            _r2 = new R2StorageService();
             _allowedDiscordIds = LoadAllowedDiscordIds();
 
             AddCredential(1);
@@ -122,34 +117,6 @@ namespace NiceTryBot.Services
         private bool IsDiscordOAuthConfigured()
             => !string.IsNullOrWhiteSpace(GetDiscordClientId()) && !string.IsNullOrWhiteSpace(GetDiscordClientSecret());
 
-        private Dictionary<string, string> GetConnectorSettingsSnapshot()
-        {
-            var dbSettings = _db.GetAllPanelSettings();
-            string GetOrDefault(string key, string fallback = "") =>
-                dbSettings.TryGetValue(key, out var val) ? val : fallback;
-
-            return new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-            {
-                ["log_channel_id"] = GetOrDefault("log_channel_id", Environment.GetEnvironmentVariable("PANEL_LOG_CHANNEL_ID")?.Trim() ?? ""),
-                ["webhook_url"] = GetOrDefault("webhook_url", Environment.GetEnvironmentVariable("PANEL_WEBHOOK_URL")?.Trim() ?? ""),
-                ["customer_role_id"] = string.IsNullOrWhiteSpace(GetOrDefault("customer_role_id")) ? DefaultCustomerRoleId.ToString(CultureInfo.InvariantCulture) : GetOrDefault("customer_role_id"),
-                ["api_shared_secret"] = GetOrDefault("api_shared_secret", Environment.GetEnvironmentVariable("LOADER_API_SECRET")?.Trim() ?? ""),
-                ["notify_on_generate"] = GetOrDefault("notify_on_generate", "true"),
-                ["notify_on_verify"] = GetOrDefault("notify_on_verify", "false"),
-                ["notify_on_hwid_mismatch"] = GetOrDefault("notify_on_hwid_mismatch", "true"),
-                ["notify_on_ban"] = GetOrDefault("notify_on_ban", "true"),
-                ["auto_sync_role_on_assign"] = GetOrDefault("auto_sync_role_on_assign", "false")
-            };
-        }
-
-        private ulong GetConfiguredCustomerRoleId(Dictionary<string, string>? settings = null)
-        {
-            settings ??= GetConnectorSettingsSnapshot();
-            return ulong.TryParse(settings.GetValueOrDefault("customer_role_id", ""), out var id) && id != 0
-                ? id
-                : DefaultCustomerRoleId;
-        }
-
         public void Start(int port = 5055)
         {
             _ = Task.Run(async () =>
@@ -197,12 +164,7 @@ namespace NiceTryBot.Services
 
                 if (ctx.Request.HttpMethod == "GET" && path == "/health")
                 {
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
-                    {
-                        ok = true,
-                        botReady = _client.ConnectionState == ConnectionState.Connected,
-                        latencyMs = _client.Latency
-                    }));
+                    await WriteJsonAsync(ctx.Response, 200, "{\"ok\":true}");
                     return;
                 }
 
@@ -236,7 +198,7 @@ namespace NiceTryBot.Services
                             return;
                         }
 
-                        await WriteTextAsync(ctx.Response, 200, PanelHtmlBuilder.PanelPage(session.CsrfToken), "text/html; charset=utf-8", noStore: true);
+                        await WriteTextAsync(ctx.Response, 200, PanelPage(session), "text/html; charset=utf-8", noStore: true);
                         return;
                     }
 
@@ -263,7 +225,7 @@ namespace NiceTryBot.Services
                 {
                     var session = GetSession(ctx);
                     if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
-                    var payload = await BuildPanelPayloadAsync(ctx, session);
+                    var payload = await BuildPanelPayloadAsync(session);
                     await WriteJsonAsync(ctx.Response, 200, payload);
                     return;
                 }
@@ -286,300 +248,11 @@ namespace NiceTryBot.Services
                     return;
                 }
 
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/bulk-action")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    await HandlePanelBulkActionAsync(ctx);
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/geo")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    var ip = ctx.Request.QueryString["ip"] ?? "";
-                    var geo = await _geoIp.LookupAsync(ip);
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, geo }, CamelCaseJsonOptions));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/geo-batch")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    await HandleGeoBatchAsync(ctx);
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/members")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    var q = (ctx.Request.QueryString["q"] ?? "").Trim();
-                    var members = SearchDiscordMembers(q);
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, members }, CamelCaseJsonOptions));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/events")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    int limit = int.TryParse(ctx.Request.QueryString["limit"], out var lv) ? Math.Clamp(lv, 1, 400) : 150;
-                    var rows = _db.GetRecentVerifyEvents(limit);
-                    _geoIp.WarmInBackground(rows.Select(r => r.Ip), 15);
-                    var items = rows.Select(r => new
-                    {
-                        id = r.Id,
-                        timestampUtc = r.TimestampUtc,
-                        eventType = r.EventType,
-                        keyCode = r.KeyCode,
-                        product = r.Product,
-                        hwid = r.Hwid,
-                        ip = r.Ip,
-                        success = r.Success,
-                        message = r.Message,
-                        geo = string.IsNullOrWhiteSpace(r.Ip) ? null : _geoIp.TryGetCached(r.Ip)
-                    });
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, events = items }, CamelCaseJsonOptions));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/banned-ips")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    var rows = _db.GetBannedIpDetails();
-                    _geoIp.WarmInBackground(rows.Select(r => r.Ip), 15);
-                    var items = rows.Select(r => new
-                    {
-                        ip = r.Ip,
-                        reason = r.Reason,
-                        bannedAtUtc = r.BannedAtUtc,
-                        geo = _geoIp.TryGetCached(r.Ip)
-                    });
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, ips = items }, CamelCaseJsonOptions));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/banned-ips")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    await HandleBannedIpManageAsync(ctx);
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/connectors")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    var settings = GetConnectorSettingsSnapshot();
-                    var payload = new
-                    {
-                        ok = true,
-                        botReady = _client.ConnectionState == ConnectionState.Connected,
-                        latencyMs = _client.Latency,
-                        botTag = _client.CurrentUser?.Username ?? "Senza Bot",
-                        botId = (_client.CurrentUser?.Id ?? 0).ToString(CultureInfo.InvariantCulture),
-                        presenceEnabled = string.Equals(Environment.GetEnvironmentVariable("ENABLE_PRESENCE_INTENT"), "true", StringComparison.OrdinalIgnoreCase),
-                        oauthConfigured = IsDiscordOAuthConfigured(),
-                        r2Configured = _r2.IsConfigured(),
-                        publicBaseUrl = GetPublicBaseUrl(ctx),
-                        callbackUrl = GetPublicBaseUrl(ctx) + "/panel/callback",
-                        guilds = _client.Guilds.Select(g => new
-                        {
-                            id = g.Id.ToString(CultureInfo.InvariantCulture),
-                            name = g.Name,
-                            memberCount = g.MemberCount
-                        }).ToList(),
-                        settings
-                    };
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(payload, CamelCaseJsonOptions));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/connectors")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    await HandleSaveConnectorsAsync(ctx);
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/connectors/test")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    await HandleTestConnectorAsync(ctx);
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/connectors/simulate-verify")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    await HandleSimulateVerifyAsync(ctx);
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/version")
-                {
-                    var activeInfo = await ResolveCurrentExeVersionAsync(ctx);
-                    if (activeInfo == null)
-                    {
-                        await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}");
-                        return;
-                    }
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
-                    {
-                        version = activeInfo.Version,
-                        url = activeInfo.Url,
-                        sha256 = activeInfo.Sha256,
-                        size = activeInfo.Size
-                    }));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/exe")
-                {
-                    var cur = _db.GetCurrentAppExe();
-                    if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
-                    if (!string.IsNullOrWhiteSpace(cur.Value.downloadUrl))
-                    {
-                        ctx.Response.StatusCode = 302;
-                        ctx.Response.Headers["Location"] = cur.Value.downloadUrl;
-                        ctx.Response.Close();
-                        return;
-                    }
-                    if (cur.Value.bytes == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"Exe not found\"}"); return; }
-                    var bytes = cur.Value.bytes;
-                    ctx.Response.StatusCode = 200;
-                    ctx.Response.ContentType = "application/octet-stream";
-                    ctx.Response.Headers["Cache-Control"] = "no-store";
-                    ctx.Response.Headers["X-Exe-Version"] = cur.Value.version;
-                    ctx.Response.ContentLength64 = bytes.Length;
-                    await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length);
-                    ctx.Response.Close();
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/exes")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    var current = await ResolveCurrentExeVersionAsync(ctx);
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
-                    {
-                        ok = true,
-                        r2WriteEnabled = _r2.HasS3WriteAccess(),
-                        r2PublicUrl = _r2.PublicBaseUrl,
-                        current,
-                        exes = _db.ListAppExes()
-                    }, CamelCaseJsonOptions));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/upload")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
-                    await HandleExeUploadAsync(ctx, session);
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/register")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF\"}"); return; }
-
-                    using var sr = new StreamReader(ctx.Request.InputStream);
-                    var body = await sr.ReadToEndAsync();
-                    using var doc = JsonDocument.Parse(body);
-                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
-                    var filename = doc.RootElement.TryGetProperty("filename", out var fEl) ? (fEl.GetString() ?? "senza.exe").Trim() : "senza.exe";
-                    var downloadUrl = doc.RootElement.TryGetProperty("downloadUrl", out var uEl) ? (uEl.GetString() ?? "").Trim() : "";
-                    var size = doc.RootElement.TryGetProperty("size", out var sEl) && sEl.TryGetInt64(out var sv) ? sv : 0;
-
-                    if (string.IsNullOrWhiteSpace(version) || string.IsNullOrWhiteSpace(downloadUrl))
-                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Falta versión o URL\"}"); return; }
-
-                    _db.SetAppExeUrl(version, filename, downloadUrl, "", size);
-                    bool r2Updated = false;
-                    if (_r2.HasS3WriteAccess())
-                    {
-                        var pub = await _r2.PublishVersionJsonAsync(version, downloadUrl, "", size);
-                        r2Updated = pub.ok;
-                    }
-                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = r2Updated ? "r2" : "db" });
-                    _db.AddVerifyEvent("admin", $"EXE v{version}", "", "", GetClientIp(ctx) ?? "", true, $"Registrado auto-update v{version} -> {downloadUrl}");
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, downloadUrl, r2Updated }));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/activate")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    using var sr = new StreamReader(ctx.Request.InputStream);
-                    var body = await sr.ReadToEndAsync();
-                    using var doc = JsonDocument.Parse(body);
-                    var version = doc.RootElement.TryGetProperty("version", out var vEl) ? (vEl.GetString() ?? "").Trim() : "";
-                    if (string.IsNullOrWhiteSpace(version) || !_db.TouchAppExe(version))
-                    { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Versión no encontrada\"}"); return; }
-
-                    var cur = _db.GetCurrentAppExe();
-                    bool r2Updated = false;
-                    if (cur != null && !string.IsNullOrWhiteSpace(cur.Value.downloadUrl) && _r2.HasS3WriteAccess())
-                    {
-                        var pub = await _r2.PublishVersionJsonAsync(cur.Value.version, cur.Value.downloadUrl, cur.Value.sha256, 0);
-                        r2Updated = pub.ok;
-                    }
-                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = r2Updated ? "r2" : "db" });
-                    _db.AddVerifyEvent("admin", $"EXE v{version}", "", "", GetClientIp(ctx) ?? "", true, $"Activada versión v{version} para auto-update");
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, r2Updated }));
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path is "/api/panel/exes/presign" or "/api/panel/exes/confirm")
-                {
-                    await WriteJsonAsync(ctx.Response, 410, "{\"ok\":false,\"error\":\"Usa subida directa en el panel\"}");
-                    return;
-                }
-
-                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/delete")
-                {
-                    var session = GetSession(ctx);
-                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
-                    using var sr = new StreamReader(ctx.Request.InputStream);
-                    var bodyJson = await sr.ReadToEndAsync();
-                    using var doc = JsonDocument.Parse(bodyJson);
-                    var version = doc.RootElement.GetProperty("version").GetString() ?? "";
-                    var ok = _db.DeleteAppExe(version);
-                    if (ok && _r2.HasS3WriteAccess())
-                    {
-                        _ = _r2.DeleteExeAsync(version);
-                    }
-                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok }));
-                    return;
-                }
-
                 if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/export")
                 {
                     var session = GetSession(ctx);
                     if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
-                    var payload = await BuildPanelPayloadAsync(ctx, session);
+                    var payload = await BuildPanelPayloadAsync(session);
                     ctx.Response.Headers["Content-Disposition"] = $"attachment; filename=\"senza-keys-{DateTime.UtcNow:yyyyMMdd-HHmm}.json\"";
                     await WriteJsonAsync(ctx.Response, 200, payload);
                     return;
@@ -595,7 +268,6 @@ namespace NiceTryBot.Services
                     await ctx.Request.InputStream.CopyToAsync(ms);
                     var bytes = ms.ToArray();
                     var (imported, skipped, importedVouches, importedTickets) = _db.ImportKeysFromSqliteBytes(bytes);
-                    _db.AddVerifyEvent("admin", "IMPORT_DB", "", "", GetClientIp(ctx) ?? "", true, $"Imported {imported} keys (skipped {skipped})");
                     await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
                     {
                         ok = true,
@@ -622,6 +294,116 @@ namespace NiceTryBot.Services
                     return;
                 }
 
+                if (ctx.Request.HttpMethod == "GET" && path == "/api/version")
+                {
+                    var cur = _db.GetCurrentAppExe();
+                    if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
+                    {
+                        version = cur.Value.version,
+                        url = "/api/exe",
+                        sha256 = cur.Value.sha256,
+                        size = cur.Value.bytes.Length
+                    }));
+                    return;
+                }
+
+                if (ctx.Request.HttpMethod == "GET" && path == "/api/exe")
+                {
+                    var cur = _db.GetCurrentAppExe();
+                    if (cur == null) { await WriteJsonAsync(ctx.Response, 404, "{\"ok\":false,\"error\":\"No exe uploaded\"}"); return; }
+                    var bytes = cur.Value.bytes;
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = "application/octet-stream";
+                    ctx.Response.Headers["Cache-Control"] = "no-store";
+                    ctx.Response.Headers["X-Exe-Version"] = cur.Value.version;
+                    ctx.Response.ContentLength64 = bytes.Length;
+                    await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length);
+                    ctx.Response.Close();
+                    return;
+                }
+
+                if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/exes")
+                {
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(_db.ListAppExes()));
+                    return;
+                }
+
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/upload")
+                {
+                    try
+                    {
+                        var session = GetSession(ctx);
+                        if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Unauthorized\"}"); return; }
+                        if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false,\"error\":\"Invalid CSRF token\"}"); return; }
+                        
+                        var version = (ctx.Request.Headers["X-Exe-Version"] ?? "").Trim();
+                        var fname = (ctx.Request.Headers["X-Exe-Name"] ?? "").Trim();
+                        
+                        Console.WriteLine($"[EXE UPLOAD] Version: {version}, Filename: {fname}, ContentLength: {ctx.Request.ContentLength64}");
+                        
+                        if (string.IsNullOrWhiteSpace(version) || version.Length > 32)
+                        { 
+                            Console.WriteLine($"[EXE UPLOAD ERROR] Invalid version: {version}");
+                            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid version\"}"); 
+                            return; 
+                        }
+                        
+                        using var ms = new MemoryStream();
+                        Console.WriteLine("[EXE UPLOAD] Reading stream...");
+                        await ctx.Request.InputStream.CopyToAsync(ms);
+                        var bytes = ms.ToArray();
+                        Console.WriteLine($"[EXE UPLOAD] Read {bytes.Length} bytes");
+                        
+                        // Allow up to 500MB (Railway has request size limits, but let's try)
+                        if (bytes.Length < 1024 || bytes.Length > 524288000)
+                        { 
+                            Console.WriteLine($"[EXE UPLOAD ERROR] Invalid size: {bytes.Length}");
+                            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid exe size (must be 1KB-500MB)\"}"); 
+                            return; 
+                        }
+                        
+                        if (string.IsNullOrWhiteSpace(fname)) fname = "senza.exe";
+                        
+                        Console.WriteLine($"[EXE UPLOAD] Saving to database...");
+                        _db.SetAppExe(version, fname, bytes);
+                        Console.WriteLine($"[EXE UPLOAD SUCCESS] Version {version}, {bytes.Length} bytes");
+                        
+                        await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, version, size = bytes.Length }));
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"[EXE UPLOAD EXCEPTION] {ex.GetType().Name}: {ex.Message}");
+                        Console.Error.WriteLine($"[EXE UPLOAD STACK] {ex.StackTrace}");
+                        try 
+                        { 
+                            await WriteJsonAsync(ctx.Response, 500, JsonSerializer.Serialize(new { ok = false, error = $"Upload failed: {ex.Message}" })); 
+                        } 
+                        catch (Exception innerEx) 
+                        { 
+                            Console.Error.WriteLine($"[EXE UPLOAD] Failed to write error response: {innerEx.Message}"); 
+                        }
+                        return;
+                    }
+                }
+
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/exes/delete")
+                {
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
+                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
+                    using var sr = new StreamReader(ctx.Request.InputStream);
+                    var bodyJson = await sr.ReadToEndAsync();
+                    var doc = JsonDocument.Parse(bodyJson);
+                    var version = doc.RootElement.GetProperty("version").GetString() ?? "";
+                    var ok = _db.DeleteAppExe(version);
+                    await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok }));
+                    return;
+                }
+
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/verify")
                 {
                     await HandleVerifyAsync(ctx);
@@ -642,11 +424,6 @@ namespace NiceTryBot.Services
                 try { await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Bad request\"}"); } catch { }
             }
         }
-
-        private static readonly JsonSerializerOptions CamelCaseJsonOptions = new()
-        {
-            PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-        };
 
         private async Task StartDiscordOAuthAsync(HttpListenerContext ctx)
         {
@@ -776,7 +553,7 @@ namespace NiceTryBot.Services
 
             if (!_allowedDiscordIds.Contains(discordId))
             {
-                await WriteTextAsync(ctx.Response, 403, PanelHtmlBuilder.ForbiddenPage(username, discordId), "text/html; charset=utf-8", noStore: true);
+                await WriteTextAsync(ctx.Response, 403, ForbiddenPage(username, discordId), "text/html; charset=utf-8", noStore: true);
                 return;
             }
 
@@ -841,85 +618,6 @@ namespace NiceTryBot.Services
             Redirect(ctx.Response, "/panel");
         }
 
-        private async Task HandleGeoBatchAsync(HttpListenerContext ctx)
-        {
-            using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-            var body = await sr.ReadToEndAsync();
-            if (body.Length > 16384) { await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false}"); return; }
-
-            using var doc = JsonDocument.Parse(body);
-            if (!doc.RootElement.TryGetProperty("ips", out var ipsEl) || ipsEl.ValueKind != JsonValueKind.Array)
-            {
-                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false}");
-                return;
-            }
-
-            var rawList = ipsEl.EnumerateArray()
-                .Where(x => x.ValueKind == JsonValueKind.String)
-                .Select(x => x.GetString()?.Trim() ?? "")
-                .Where(s => !string.IsNullOrWhiteSpace(s))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Take(40)
-                .ToList();
-
-            var geos = new Dictionary<string, IpGeoInfo>(StringComparer.OrdinalIgnoreCase);
-            var tasks = rawList.Select(async raw =>
-            {
-                var info = await _geoIp.LookupAsync(raw);
-                lock (geos) geos[raw] = info;
-            });
-            await Task.WhenAll(tasks);
-
-            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, geos }, CamelCaseJsonOptions));
-        }
-
-        private List<object> SearchDiscordMembers(string query)
-        {
-            var results = new List<object>();
-            var customerRoleId = GetConfiguredCustomerRoleId();
-            var seen = new HashSet<ulong>();
-            var q = query.Trim();
-
-            foreach (var guild in _client.Guilds)
-            {
-                foreach (var m in guild.Users)
-                {
-                    if (m.IsBot || !seen.Add(m.Id)) continue;
-
-                    var idStr = m.Id.ToString(CultureInfo.InvariantCulture);
-                    var username = m.Username ?? "";
-                    var globalName = !string.IsNullOrWhiteSpace(m.GlobalName) ? m.GlobalName : username;
-                    var nick = m.Nickname ?? "";
-
-                    if (!string.IsNullOrEmpty(q))
-                    {
-                        bool match = username.Contains(q, StringComparison.OrdinalIgnoreCase)
-                            || globalName.Contains(q, StringComparison.OrdinalIgnoreCase)
-                            || nick.Contains(q, StringComparison.OrdinalIgnoreCase)
-                            || idStr.Contains(q, StringComparison.OrdinalIgnoreCase);
-                        if (!match) continue;
-                    }
-
-                    bool hasCustomer = m.Roles.Any(r => r.Id == customerRoleId || string.Equals(r.Name, "Customer", StringComparison.OrdinalIgnoreCase));
-                    var avatarUrl = m.GetAvatarUrl(ImageFormat.Png, 128)
-                        ?? m.GetDefaultAvatarUrl()
-                        ?? $"https://cdn.discordapp.com/embed/avatars/{(m.Id >> 22) % 6}.png";
-
-                    results.Add(new
-                    {
-                        id = idStr,
-                        username,
-                        globalName = string.IsNullOrWhiteSpace(nick) ? globalName : nick,
-                        avatarUrl,
-                        hasCustomerRole = hasCustomer
-                    });
-
-                    if (results.Count >= 15) return results;
-                }
-            }
-            return results;
-        }
-
         private async Task HandlePanelGenerateAsync(HttpListenerContext ctx, PanelSession session)
         {
             if (!ctx.Request.ContentType?.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) ?? true)
@@ -940,11 +638,9 @@ namespace NiceTryBot.Services
             var notes = root.TryGetProperty("notes", out var nEl) ? (nEl.GetString() ?? "").Trim() : "";
             var assignRaw = root.TryGetProperty("assignDiscordId", out var aEl) ? (aEl.GetString() ?? "").Trim() : "";
             var channelRaw = root.TryGetProperty("discordChannelId", out var cEl) ? (cEl.GetString() ?? "").Trim() : "";
-
-            var settings = GetConnectorSettingsSnapshot();
-            if (string.IsNullOrWhiteSpace(channelRaw) && settings.GetValueOrDefault("notify_on_generate") == "true")
+            if (string.IsNullOrWhiteSpace(channelRaw))
             {
-                channelRaw = settings.GetValueOrDefault("log_channel_id", "");
+                channelRaw = Environment.GetEnvironmentVariable("PANEL_LOG_CHANNEL_ID")?.Trim() ?? "";
             }
 
             if (string.IsNullOrWhiteSpace(product) || string.IsNullOrWhiteSpace(duration))
@@ -997,14 +693,6 @@ namespace NiceTryBot.Services
                 createdCodes.Add(code);
             }
 
-            if (assignId != 0 && settings.GetValueOrDefault("auto_sync_role_on_assign") == "true")
-            {
-                await TrySetCustomerRoleAsync(assignId, grant: true, settings);
-            }
-
-            _db.AddVerifyEvent("admin", string.Join(", ", createdCodes.Take(3)), product, "", GetClientIp(ctx) ?? "", true,
-                $"Generadas {createdCodes.Count} key(s) ({duration}) por {creatorName}");
-
             if (ulong.TryParse(channelRaw, out var targetChannelId) && targetChannelId != 0)
             {
                 if (_client.GetChannel(targetChannelId) is IMessageChannel textCh)
@@ -1025,63 +713,7 @@ namespace NiceTryBot.Services
                 }
             }
 
-            if (settings.GetValueOrDefault("notify_on_generate") == "true")
-            {
-                _ = SendWebhookNotificationAsync(
-                    settings.GetValueOrDefault("webhook_url", ""),
-                    "🔑 Nuevas Keys Generadas",
-                    $"**Producto:** {product} ({duration})\n**Cantidad:** {createdCodes.Count}\n**Admin:** {creatorName}\n```{string.Join("\n", createdCodes)}```",
-                    0x8b5cf6);
-            }
-
             await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, keys = createdCodes }));
-        }
-
-        private async Task HandlePanelBulkActionAsync(HttpListenerContext ctx)
-        {
-            using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-            var body = await sr.ReadToEndAsync();
-            if (body.Length > 32768) { await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false}"); return; }
-
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            string action = root.TryGetProperty("action", out var aEl) ? (aEl.GetString() ?? "").Trim() : "";
-            if (!root.TryGetProperty("keys", out var keysEl) || keysEl.ValueKind != JsonValueKind.Array || string.IsNullOrWhiteSpace(action))
-            {
-                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Solicitud inválida\"}");
-                return;
-            }
-
-            var codes = keysEl.EnumerateArray()
-                .Where(x => x.ValueKind == JsonValueKind.String)
-                .Select(x => (x.GetString() ?? "").Trim())
-                .Where(s => !string.IsNullOrEmpty(s))
-                .Distinct(StringComparer.Ordinal)
-                .Take(100)
-                .ToList();
-
-            int done = 0;
-            var settings = GetConnectorSettingsSnapshot();
-            foreach (var code in codes)
-            {
-                bool ok = false;
-                switch (action)
-                {
-                    case "reset": ok = _keyService.ResetHWID(code); break;
-                    case "add1d": ok = _keyService.AddTime(code, 1, 0, out _); break;
-                    case "add7d": ok = _keyService.AddTime(code, 7, 0, out _); break;
-                    case "ban":
-                        ok = _keyService.SetKeyBanned(code, true, out var cid);
-                        if (ok && cid != 0) await TrySetCustomerRoleAsync(cid, false, settings);
-                        break;
-                    case "unban": ok = _keyService.SetKeyBanned(code, false, out _); break;
-                    case "delete": ok = _keyService.DeleteKey(code, out _); break;
-                }
-                if (ok) done++;
-            }
-
-            _db.AddVerifyEvent("admin", $"BULK:{done}/{codes.Count}", "", "", GetClientIp(ctx) ?? "", true, $"Bulk {action} en {done} key(s)");
-            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, message = $"Acción '{action}' aplicada a {done}/{codes.Count} keys." }));
         }
 
         private async Task HandlePanelActionAsync(HttpListenerContext ctx)
@@ -1109,8 +741,6 @@ namespace NiceTryBot.Services
 
             bool ok = false;
             string msg = string.Empty;
-            var settings = GetConnectorSettingsSnapshot();
-            var clientIp = GetClientIp(ctx) ?? "";
 
             switch (action)
             {
@@ -1142,10 +772,8 @@ namespace NiceTryBot.Services
                 {
                     ok = _keyService.SetKeyBanned(key, true, out var claimedId);
                     if (ok && claimedId != 0)
-                        await TrySetCustomerRoleAsync(claimedId, false, settings);
+                        await TryRemoveCustomerRoleAsync(claimedId);
                     msg = ok ? "Key baneada." : "Key no encontrada.";
-                    if (ok && settings.GetValueOrDefault("notify_on_ban") == "true")
-                        _ = DispatchConnectorNoticeAsync(settings, "⛔ Key Baneada", $"Key `{key}` baneada desde el panel.", 0xef4444);
                     break;
                 }
                 case "unban":
@@ -1173,46 +801,12 @@ namespace NiceTryBot.Services
                             profile?.Username ?? "",
                             profile?.GlobalName ?? "",
                             profile?.AvatarUrl ?? "");
-                        if (ok && settings.GetValueOrDefault("auto_sync_role_on_assign") == "true")
-                            await TrySetCustomerRoleAsync(targetId, true, settings);
-                        _userCache.TryRemove(targetId, out _);
                         msg = ok ? "Usuario vinculado." : "Key no encontrada.";
                     }
                     else
                     {
                         msg = "Discord ID inválido.";
                     }
-                    break;
-                }
-                case "sync_role":
-                {
-                    var targetKey = _keyService.GetKeyInfo(key);
-                    var targetUid = targetKey == null ? 0UL : (targetKey.ClaimedByDiscordId != 0 ? targetKey.ClaimedByDiscordId : targetKey.OwnerId);
-                    if (targetUid == 0)
-                    {
-                        msg = "La key no tiene usuario de Discord vinculado.";
-                        break;
-                    }
-                    bool grant = !root.TryGetProperty("grant", out var gEl) || gEl.ValueKind != JsonValueKind.False;
-                    ok = await TrySetCustomerRoleAsync(targetUid, grant, settings);
-                    _userCache.TryRemove(targetUid, out _);
-                    msg = ok
-                        ? (grant ? "Rol Customer asignado en Discord." : "Rol Customer retirado en Discord.")
-                        : "No se pudo modificar el rol (el usuario no está en el servidor o faltan permisos).";
-                    break;
-                }
-                case "dm_user":
-                {
-                    var targetKey = _keyService.GetKeyInfo(key);
-                    var targetUid = targetKey == null ? 0UL : (targetKey.ClaimedByDiscordId != 0 ? targetKey.ClaimedByDiscordId : targetKey.OwnerId);
-                    if (targetKey == null || targetUid == 0)
-                    {
-                        msg = "La key no tiene usuario de Discord vinculado.";
-                        break;
-                    }
-                    var extraMsg = root.TryGetProperty("message", out var mEl) ? (mEl.GetString() ?? "").Trim() : "";
-                    ok = await TrySendKeyDmAsync(targetUid, targetKey, extraMsg);
-                    msg = ok ? "DM enviado correctamente por Discord." : "No se pudo enviar DM (el usuario tiene DMs cerrados o no comparte servidor).";
                     break;
                 }
                 case "update_notes":
@@ -1235,8 +829,6 @@ namespace NiceTryBot.Services
                         _keyService.BanIp(ip, $"Banned via panel (key {key})");
                         ok = true;
                         msg = $"IP {ip} baneada.";
-                        if (settings.GetValueOrDefault("notify_on_ban") == "true")
-                            _ = DispatchConnectorNoticeAsync(settings, "🛡️ IP Baneada", $"IP `{ip}` bloqueada (Key `{key}`).", 0xef4444);
                     }
                     break;
                 }
@@ -1290,8 +882,6 @@ namespace NiceTryBot.Services
                     msg = ok
                         ? $"Usuario {targetUid} baneado en Discord ({bannedGuilds} servidor/es), key e IP bloqueadas."
                         : "No se pudo banear en Discord (revisa permisos Ban Members del bot). Key bloqueada.";
-                    if (settings.GetValueOrDefault("notify_on_ban") == "true")
-                        _ = DispatchConnectorNoticeAsync(settings, "🔨 Ban en Discord + Key", $"Usuario `{targetUid}` / Key `{key}`.\n{msg}", 0xef4444);
                     break;
                 }
                 default:
@@ -1299,327 +889,11 @@ namespace NiceTryBot.Services
                     break;
             }
 
-            _db.AddVerifyEvent("admin", key, "", "", clientIp, ok, $"{action}: {msg}");
             await WriteJsonAsync(ctx.Response, ok ? 200 : 400, JsonSerializer.Serialize(new { ok, message = msg }));
-        }
-
-        private async Task HandleBannedIpManageAsync(HttpListenerContext ctx)
-        {
-            using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-            var body = await sr.ReadToEndAsync();
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-            var action = root.TryGetProperty("action", out var aEl) ? (aEl.GetString() ?? "").Trim() : "";
-            var ip = GeoIpService.NormalizeIp(root.TryGetProperty("ip", out var ipEl) ? ipEl.GetString() : "");
-            var reason = root.TryGetProperty("reason", out var rEl) ? (rEl.GetString() ?? "").Trim() : "";
-
-            if (string.IsNullOrWhiteSpace(ip))
-            {
-                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"message\":\"IP inválida.\"}");
-                return;
-            }
-
-            if (action == "ban")
-            {
-                _keyService.BanIp(ip, string.IsNullOrWhiteSpace(reason) ? "Manual ban via KeyAdmin" : reason);
-                _db.AddVerifyEvent("admin", "IP_BAN", "", "", ip, true, $"IP {ip} baneada: {reason}");
-                await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, message = $"IP {ip} baneada." }));
-                return;
-            }
-            if (action == "unban")
-            {
-                _keyService.UnbanIp(ip);
-                _db.AddVerifyEvent("admin", "IP_UNBAN", "", "", ip, true, $"IP {ip} desbaneada");
-                await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, message = $"IP {ip} desbaneada." }));
-                return;
-            }
-
-            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"message\":\"Acción desconocida.\"}");
-        }
-
-        private async Task HandleSaveConnectorsAsync(HttpListenerContext ctx)
-        {
-            using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-            var body = await sr.ReadToEndAsync();
-            if (body.Length > 16384) { await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false}"); return; }
-
-            using var doc = JsonDocument.Parse(body);
-            var allowedKeys = new[]
-            {
-                "log_channel_id", "webhook_url", "customer_role_id", "api_shared_secret",
-                "notify_on_generate", "notify_on_verify", "notify_on_hwid_mismatch", "notify_on_ban", "auto_sync_role_on_assign"
-            };
-
-            var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var k in allowedKeys)
-            {
-                if (doc.RootElement.TryGetProperty(k, out var el) && el.ValueKind == JsonValueKind.String)
-                    updates[k] = (el.GetString() ?? "").Trim();
-            }
-
-            _db.SetPanelSettings(updates);
-            _userCache.Clear();
-            _db.AddVerifyEvent("admin", "CONNECTORS", "", "", GetClientIp(ctx) ?? "", true, "Configuración de conectores guardada");
-            await WriteJsonAsync(ctx.Response, 200, "{\"ok\":true,\"message\":\"Conectores guardados correctamente.\"}");
-        }
-
-        private async Task HandleTestConnectorAsync(HttpListenerContext ctx)
-        {
-            using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-            var body = await sr.ReadToEndAsync();
-            using var doc = JsonDocument.Parse(body);
-            var target = doc.RootElement.TryGetProperty("target", out var tEl) ? (tEl.GetString() ?? "").Trim() : "";
-            var settings = GetConnectorSettingsSnapshot();
-
-            if (target == "channel")
-            {
-                var chRaw = settings.GetValueOrDefault("log_channel_id", "");
-                if (!ulong.TryParse(chRaw, out var chId) || chId == 0)
-                {
-                    await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"message\":\"Selecciona y guarda primero un canal de Discord.\"}");
-                    return;
-                }
-                if (_client.GetChannel(chId) is not IMessageChannel ch)
-                {
-                    await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"message\":\"No se encontró ese canal o el bot no tiene acceso.\"}");
-                    return;
-                }
-                var embed = new EmbedBuilder()
-                    .WithTitle("🔌 Test de Conector · Senza KeyAdmin")
-                    .WithDescription("El conector entre el Panel Web y este canal de Discord funciona correctamente.")
-                    .WithColor(new Color(0x06, 0xB6, 0xD4))
-                    .WithCurrentTimestamp()
-                    .Build();
-                await ch.SendMessageAsync(embed: embed);
-                await WriteJsonAsync(ctx.Response, 200, "{\"ok\":true,\"message\":\"Mensaje de prueba enviado al canal de Discord.\"}");
-                return;
-            }
-
-            if (target == "webhook")
-            {
-                var wh = settings.GetValueOrDefault("webhook_url", "");
-                if (string.IsNullOrWhiteSpace(wh))
-                {
-                    await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"message\":\"Configura y guarda una Webhook URL primero.\"}");
-                    return;
-                }
-                bool sent = await SendWebhookNotificationAsync(wh, "🔌 Test Webhook · Senza KeyAdmin", "Conexión Webhook operativa correctamente.", 0x06b6d4);
-                await WriteJsonAsync(ctx.Response, sent ? 200 : 400, sent
-                    ? "{\"ok\":true,\"message\":\"Webhook probado correctamente.\"}"
-                    : "{\"ok\":false,\"message\":\"No se pudo enviar al Webhook (revisa la URL).\"}");
-                return;
-            }
-
-            await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"message\":\"Destino de prueba inválido.\"}");
-        }
-
-        private async Task HandleSimulateVerifyAsync(HttpListenerContext ctx)
-        {
-            using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
-            var body = await sr.ReadToEndAsync();
-            using var doc = JsonDocument.Parse(body);
-            var r = doc.RootElement;
-            string code = r.TryGetProperty("key", out var kp) ? (kp.GetString() ?? "").Trim() : "";
-            string hwid = r.TryGetProperty("hwid", out var hp) ? (hp.GetString() ?? "").Trim() : "";
-            string? expectedProduct = r.TryGetProperty("product", out var pp) ? pp.GetString()?.Trim() : null;
-            if (string.IsNullOrWhiteSpace(expectedProduct)) expectedProduct = null;
-
-            string error = "";
-            bool wouldPass = false;
-            var key = string.IsNullOrWhiteSpace(code) ? null : _keyService.GetKeyInfo(code);
-
-            if (string.IsNullOrWhiteSpace(code) || string.IsNullOrWhiteSpace(hwid))
-                error = "Missing key or HWID.";
-            else if (key == null)
-                error = "Invalid key.";
-            else if (key.Banned)
-                error = "Key is banned.";
-            else if (key.ClaimedByDiscordId == 0)
-                error = "Key valid, but need customer role.";
-            else if (!string.IsNullOrWhiteSpace(expectedProduct) && !string.Equals(key.Product, expectedProduct, StringComparison.OrdinalIgnoreCase))
-                error = $"Key is for {key.Product}, not {expectedProduct}.";
-            else
-            {
-                var life = KeyService.GetDurationLife(key.Duration);
-                if (life.HasValue && key.ActivatedAtUtc.HasValue && DateTime.UtcNow > key.ActivatedAtUtc.Value + life.Value)
-                    error = "Key has expired.";
-                else if (!string.IsNullOrWhiteSpace(key.HWID) && !string.Equals(key.HWID, hwid, StringComparison.Ordinal))
-                    error = "HWID mismatch (key locked to another PC).";
-                else
-                    wouldPass = true;
-            }
-
-            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
-            {
-                dryRun = true,
-                wouldPass,
-                httpStatus = wouldPass ? 200 : 403,
-                error = wouldPass ? null : error,
-                product = key?.Product,
-                duration = key?.Duration,
-                hwidBound = key?.HWID,
-                claimedByDiscordId = key?.ClaimedByDiscordId.ToString(CultureInfo.InvariantCulture)
-            }, CamelCaseJsonOptions));
-        }
-
-        private sealed record ActiveExeVersionDto(string Version, string Url, string Sha256, long Size, string Source);
-
-        private async Task<ActiveExeVersionDto?> ResolveCurrentExeVersionAsync(HttpListenerContext ctx)
-        {
-            var sourcePref = _db.GetPanelSetting("exe_source") ?? "";
-            var dbCur = _db.GetCurrentAppExe();
-
-            if (!string.Equals(sourcePref, "db", StringComparison.OrdinalIgnoreCase) && _r2.IsConfigured())
-            {
-                var latest = await _r2.GetLatestVersionAsync();
-                if (latest != null)
-                {
-                    return new ActiveExeVersionDto(latest.Value.version, latest.Value.publicUrl, latest.Value.sha256, latest.Value.size, "r2");
-                }
-            }
-
-            if (dbCur != null)
-            {
-                var url = !string.IsNullOrWhiteSpace(dbCur.Value.downloadUrl)
-                    ? dbCur.Value.downloadUrl
-                    : GetPublicBaseUrl(ctx) + "/api/exe";
-                var size = dbCur.Value.bytes != null ? dbCur.Value.bytes.LongLength : 0L;
-                return new ActiveExeVersionDto(dbCur.Value.version, url, dbCur.Value.sha256, size, !string.IsNullOrWhiteSpace(dbCur.Value.downloadUrl) ? "r2-url" : "db");
-            }
-
-            if (string.Equals(sourcePref, "db", StringComparison.OrdinalIgnoreCase) && _r2.IsConfigured())
-            {
-                var latest = await _r2.GetLatestVersionAsync();
-                if (latest != null)
-                {
-                    return new ActiveExeVersionDto(latest.Value.version, latest.Value.publicUrl, latest.Value.sha256, latest.Value.size, "r2");
-                }
-            }
-
-            return null;
-        }
-
-        private async Task HandleExeUploadAsync(HttpListenerContext ctx, PanelSession session)
-        {
-            var version = (ctx.Request.QueryString["version"] ?? "").Trim();
-            var filename = Path.GetFileName((ctx.Request.QueryString["filename"] ?? "").Trim());
-            if (string.IsNullOrWhiteSpace(version))
-            {
-                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Indica la versión (ej: 1.0.8).\"}");
-                return;
-            }
-            if (string.IsNullOrWhiteSpace(filename))
-                filename = $"senza-{version}.exe";
-
-            const int MaxExeBytes = 150 * 1024 * 1024;
-            if (ctx.Request.ContentLength64 > MaxExeBytes)
-            {
-                await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false,\"error\":\"Archivo demasiado grande (máx 150 MB).\"}");
-                return;
-            }
-
-            using var ms = new MemoryStream();
-            var buffer = new byte[81920];
-            int read;
-            while ((read = await ctx.Request.InputStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
-            {
-                if (ms.Length + read > MaxExeBytes)
-                {
-                    await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false,\"error\":\"Archivo demasiado grande (máx 150 MB).\"}");
-                    return;
-                }
-                ms.Write(buffer, 0, read);
-            }
-
-            var bytes = ms.ToArray();
-            if (bytes.Length < 1024)
-            {
-                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"El archivo .exe está vacío o es inválido.\"}");
-                return;
-            }
-
-            string storageMode = "db";
-            string finalUrl = GetPublicBaseUrl(ctx) + "/api/exe";
-            string sha256 = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
-            string r2Warning = "";
-
-            if (_r2.HasS3WriteAccess())
-            {
-                var up = await _r2.UploadExeAndPublishAsync(version, filename, bytes);
-                if (up.ok && !string.IsNullOrWhiteSpace(up.publicUrl))
-                {
-                    _db.SetAppExeUrl(version, filename, up.publicUrl, up.sha256, bytes.LongLength);
-                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = "r2" });
-                    storageMode = "r2";
-                    finalUrl = up.publicUrl;
-                    sha256 = up.sha256;
-                }
-                else
-                {
-                    r2Warning = up.error;
-                    _db.SetAppExe(version, filename, bytes);
-                    _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = "db" });
-                }
-            }
-            else
-            {
-                _db.SetAppExe(version, filename, bytes);
-                _db.SetPanelSettings(new Dictionary<string, string> { ["exe_source"] = "db" });
-            }
-
-            var creator = !string.IsNullOrWhiteSpace(session.Username) ? session.Username : "Panel";
-            _db.AddVerifyEvent("admin", $"EXE v{version}", "", "", GetClientIp(ctx) ?? "", true,
-                $"Auto-update v{version} ({bytes.Length / 1024} KB) publicado en {storageMode.ToUpperInvariant()} por {creator}");
-
-            var settings = GetConnectorSettingsSnapshot();
-            if (settings.GetValueOrDefault("notify_on_generate") == "true")
-            {
-                _ = DispatchConnectorNoticeAsync(
-                    settings,
-                    $"🚀 Nueva versión publicada: v{version}",
-                    $"**Archivo:** `{filename}` ({bytes.Length / 1024} KB)\n**Modo:** {storageMode.ToUpperInvariant()}\n**Admin:** {creator}\nLos clientes conectados recibirán el auto-update en `/api/version`.",
-                    0x06b6d4);
-            }
-
-            var msg = storageMode == "r2"
-                ? $"v{version} subida a Cloudflare R2 y version.json actualizado para todos."
-                : $"v{version} publicada desde el servidor (/api/exe) para auto-update" + (string.IsNullOrEmpty(r2Warning) ? "." : $" (R2 fallback: {r2Warning}).");
-
-            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
-            {
-                ok = true,
-                version,
-                filename,
-                size = bytes.LongLength,
-                sha256,
-                url = finalUrl,
-                mode = storageMode,
-                message = msg
-            }, CamelCaseJsonOptions));
-        }
-
-        private bool IsLoaderApiAuthorized(HttpListenerContext ctx)
-        {
-            var settings = GetConnectorSettingsSnapshot();
-            var secret = settings.GetValueOrDefault("api_shared_secret", "");
-            if (string.IsNullOrWhiteSpace(secret)) return true;
-
-            var provided = ctx.Request.Headers["X-Api-Key"] ?? "";
-            return !string.IsNullOrEmpty(provided) && CryptographicOperations.FixedTimeEquals(
-                Encoding.UTF8.GetBytes(provided),
-                Encoding.UTF8.GetBytes(secret));
         }
 
         private async Task HandleVerifyAsync(HttpListenerContext ctx)
         {
-            string? clientIp = GetClientIp(ctx);
-            if (!IsLoaderApiAuthorized(ctx))
-            {
-                _db.AddVerifyEvent("verify", "", "", "", clientIp ?? "", false, "Unauthorized X-Api-Key");
-                await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Invalid API key.\"}");
-                return;
-            }
-
             using var reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
             var body = await reader.ReadToEndAsync();
             using var doc = JsonDocument.Parse(body);
@@ -1628,8 +902,7 @@ namespace NiceTryBot.Services
             string key = root.TryGetProperty("key", out var kp) ? (kp.GetString() ?? "") : "";
             string hwid = root.TryGetProperty("hwid", out var hp) ? (hp.GetString() ?? "") : "";
             string? product = root.TryGetProperty("product", out var pp) ? pp.GetString() : null;
-
-            var settings = GetConnectorSettingsSnapshot();
+            string? clientIp = GetClientIp(ctx);
 
             if (_keyService.VerifyAndBindHwid(key, hwid, product, out var err, out var keyObj, clientIp) && keyObj != null)
             {
@@ -1657,17 +930,6 @@ namespace NiceTryBot.Services
                     ? new DateTimeOffset(keyObj.ActivatedAtUtc.Value + life.Value).ToUnixTimeSeconds()
                     : DateTimeOffset.UtcNow.AddYears(10).ToUnixTimeSeconds();
 
-                _db.AddVerifyEvent("verify", keyObj.Code, keyObj.Product, hwid, clientIp ?? "", true, "Verificación correcta");
-                if (!string.IsNullOrWhiteSpace(clientIp)) _geoIp.WarmInBackground(new[] { clientIp }, 1);
-                if (settings.GetValueOrDefault("notify_on_verify") == "true")
-                {
-                    _ = DispatchConnectorNoticeAsync(
-                        settings,
-                        "✅ Verify Exitoso",
-                        $"Key: `{keyObj.Code}` ({keyObj.Product})\nUsuario: {discordName}\nIP: `{clientIp ?? "—"}`",
-                        0x22c55e);
-                }
-
                 var okJson = JsonSerializer.Serialize(new
                 {
                     ok = true,
@@ -1681,29 +943,12 @@ namespace NiceTryBot.Services
             }
             else
             {
-                _db.AddVerifyEvent("verify", key.Trim(), product ?? "", hwid, clientIp ?? "", false, err);
-                if (!string.IsNullOrWhiteSpace(clientIp)) _geoIp.WarmInBackground(new[] { clientIp }, 1);
-                if (settings.GetValueOrDefault("notify_on_hwid_mismatch") == "true")
-                {
-                    _ = DispatchConnectorNoticeAsync(
-                        settings,
-                        "⚠️ Verify Rechazado",
-                        $"Key: `{key.Trim()}`\nError: **{err}**\nIP: `{clientIp ?? "—"}`\nHWID: `{hwid}`",
-                        0xf59e0b);
-                }
                 await WriteJsonAsync(ctx.Response, 403, JsonSerializer.Serialize(new { ok = false, error = err }));
             }
         }
 
         private async Task HandleHeartbeatAsync(HttpListenerContext ctx)
         {
-            string? clientIp = GetClientIp(ctx);
-            if (!IsLoaderApiAuthorized(ctx))
-            {
-                await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"Invalid API key.\"}");
-                return;
-            }
-
             using var reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
             var body = await reader.ReadToEndAsync();
             using var doc = JsonDocument.Parse(body);
@@ -1711,41 +956,47 @@ namespace NiceTryBot.Services
 
             string key = root.TryGetProperty("key", out var kp) ? (kp.GetString() ?? "") : "";
             string hwid = root.TryGetProperty("hwid", out var hp) ? (hp.GetString() ?? "") : "";
+            string? clientIp = GetClientIp(ctx);
 
             if (_keyService.RecordHeartbeat(key, hwid, clientIp, out var err))
             {
-                _db.AddVerifyEvent("heartbeat", key.Trim(), "", hwid, clientIp ?? "", true, "Heartbeat OK");
                 await WriteJsonAsync(ctx.Response, 200, "{\"ok\":true}");
             }
             else
             {
-                _db.AddVerifyEvent("heartbeat", key.Trim(), "", hwid, clientIp ?? "", false, err);
                 await WriteJsonAsync(ctx.Response, 403, JsonSerializer.Serialize(new { ok = false, error = err }));
             }
         }
 
         private static string? GetClientIp(HttpListenerContext ctx)
         {
-            static string? PickValid(string? raw)
+            string? PickValid(string? raw)
             {
                 if (string.IsNullOrWhiteSpace(raw)) return null;
-                var norm = GeoIpService.NormalizeIp(raw.Split(',')[0]);
-                return string.IsNullOrEmpty(norm) ? null : norm;
+                var candidate = raw.Split(',')[0].Trim();
+                if (candidate.StartsWith("[") && candidate.Contains(']'))
+                {
+                    var end = candidate.IndexOf(']');
+                    candidate = candidate.Substring(1, end - 1);
+                }
+                else if (candidate.Count(c => c == ':') == 1)
+                {
+                    candidate = candidate.Split(':')[0];
+                }
+                return IPAddress.TryParse(candidate, out var parsed) ? parsed.ToString() : null;
             }
 
             return PickValid(ctx.Request.Headers["CF-Connecting-IP"])
                 ?? PickValid(ctx.Request.Headers["X-Forwarded-For"])
                 ?? PickValid(ctx.Request.Headers["X-Real-IP"])
-                ?? PickValid(ctx.Request.RemoteEndPoint?.Address.ToString());
+                ?? ctx.Request.RemoteEndPoint?.Address.ToString();
         }
 
-        private async Task<string> BuildPanelPayloadAsync(HttpListenerContext ctx, PanelSession session)
+        private async Task<string> BuildPanelPayloadAsync(PanelSession session)
         {
             var keys = _keyService.GetAllKeys();
             var allTickets = _db.GetAllTickets();
             var allVouches = _db.GetAllVouches();
-            var settings = GetConnectorSettingsSnapshot();
-            var customerRoleId = GetConfiguredCustomerRoleId(settings);
 
             var ticketsByUser = allTickets.GroupBy(t => t.UserId).ToDictionary(g => g.Key, g => g.ToList());
             var vouchesByUser = allVouches.GroupBy(v => v.UserId).ToDictionary(g => g.Key, g => g.ToList());
@@ -1759,10 +1010,8 @@ namespace NiceTryBot.Services
             var profiles = new Dictionary<ulong, CachedDiscordProfile?>();
             foreach (var uid in userIds)
             {
-                profiles[uid] = await ResolveDiscordUserAsync(uid, customerRoleId);
+                profiles[uid] = await ResolveDiscordUserAsync(uid);
             }
-
-            _geoIp.WarmInBackground(keys.Select(k => k.LastIp), 20);
 
             var now = DateTime.UtcNow;
             var bannedIps = _keyService.GetBannedIps();
@@ -1832,7 +1081,6 @@ namespace NiceTryBot.Services
                 bool isDiscordOnline = discordStatus is "Online" or "Idle" or "DoNotDisturb" or "AFK";
                 if (loaderOnline || isDiscordOnline) onlineCount++;
                 bool ipBanned = !string.IsNullOrWhiteSpace(k.LastIp) && bannedIps.Contains(k.LastIp);
-                var cachedGeo = !string.IsNullOrWhiteSpace(k.LastIp) ? _geoIp.TryGetCached(k.LastIp) : null;
 
                 object? discordUserObj = null;
                 if (effectiveUserId != 0)
@@ -1887,7 +1135,6 @@ namespace NiceTryBot.Services
                     expiresAtUtc = expiresAt?.ToString("O"),
                     lastVerifiedAtUtc = k.LastVerifiedAtUtc?.ToString("O"),
                     lastIp = k.LastIp ?? "",
-                    lastIpGeo = cachedGeo,
                     ipHistory = k.IpHistory ?? "",
                     ipBanned,
                     loaderOnline,
@@ -1934,13 +1181,11 @@ namespace NiceTryBot.Services
                 bot = new
                 {
                     ready = _client.ConnectionState == ConnectionState.Connected,
-                    latencyMs = _client.Latency,
                     botTag = _client.CurrentUser?.Username ?? "Senza Bot",
                     botId = (_client.CurrentUser?.Id ?? 0).ToString(CultureInfo.InvariantCulture),
                     guilds = guildSummaries,
                     channels = textChannels,
-                    presenceEnabled,
-                    publicBaseUrl = GetPublicBaseUrl(ctx)
+                    presenceEnabled
                 },
                 stats = new
                 {
@@ -1953,12 +1198,10 @@ namespace NiceTryBot.Services
                     hwidBound = hwidCount,
                     onlineNow = onlineCount
                 },
-                bannedIpCount = bannedIps.Count,
-                recentEventsCount = _db.GetRecentVerifyEvents(400).Count,
                 keys = keyItems
             };
 
-            return JsonSerializer.Serialize(payload, CamelCaseJsonOptions);
+            return JsonSerializer.Serialize(payload);
         }
 
         private string GetLiveDiscordStatus(ulong userId, bool presenceEnabled)
@@ -1973,7 +1216,7 @@ namespace NiceTryBot.Services
             return user != null ? user.Status.ToString() : "Offline";
         }
 
-        private async Task<CachedDiscordProfile?> ResolveDiscordUserAsync(ulong userId, ulong? customerRoleIdOverride = null)
+        private async Task<CachedDiscordProfile?> ResolveDiscordUserAsync(ulong userId)
         {
             if (userId == 0) return null;
 
@@ -1982,8 +1225,6 @@ namespace NiceTryBot.Services
             {
                 return cached;
             }
-
-            var customerRoleId = customerRoleIdOverride ?? GetConfiguredCustomerRoleId();
 
             try
             {
@@ -2027,7 +1268,7 @@ namespace NiceTryBot.Services
                         {
                             var role = guild.GetRole(roleId);
                             if (role == null || role.IsEveryone) continue;
-                            if (role.Id == customerRoleId ||
+                            if (role.Id == 1571134904618717244UL ||
                                 string.Equals(role.Name, "Customer", StringComparison.OrdinalIgnoreCase))
                             {
                                 hasCustomerRole = true;
@@ -2064,120 +1305,23 @@ namespace NiceTryBot.Services
             }
         }
 
-        private async Task<bool> TrySetCustomerRoleAsync(ulong userId, bool grant, Dictionary<string, string>? settings = null)
+        private async Task TryRemoveCustomerRoleAsync(ulong userId)
         {
-            var customerRoleId = GetConfiguredCustomerRoleId(settings);
-            bool anySuccess = false;
             foreach (var guild in _client.Guilds)
             {
                 try
                 {
-                    var role = guild.GetRole(customerRoleId)
+                    var role = guild.GetRole(1571134904618717244UL)
                         ?? guild.Roles.FirstOrDefault(r => string.Equals(r.Name, "Customer", StringComparison.OrdinalIgnoreCase));
                     if (role == null) continue;
 
                     IGuildUser? member = guild.GetUser(userId) ?? await ((IGuild)guild).GetUserAsync(userId);
-                    if (member == null) continue;
-
-                    if (grant && !member.RoleIds.Contains(role.Id))
-                    {
-                        await member.AddRoleAsync(role);
-                        anySuccess = true;
-                    }
-                    else if (!grant && member.RoleIds.Contains(role.Id))
+                    if (member != null && member.RoleIds.Contains(role.Id))
                     {
                         await member.RemoveRoleAsync(role);
-                        anySuccess = true;
-                    }
-                    else
-                    {
-                        anySuccess = true;
                     }
                 }
                 catch { }
-            }
-            return anySuccess;
-        }
-
-        private async Task<bool> TrySendKeyDmAsync(ulong userId, Key key, string customMessage)
-        {
-            try
-            {
-                IUser? user = _client.GetUser(userId);
-                if (user == null) user = await _client.Rest.GetUserAsync(userId);
-                if (user == null) return false;
-
-                var dm = await user.CreateDMChannelAsync();
-                var embed = new EmbedBuilder()
-                    .WithTitle("🔑 Tu licencia · Senza")
-                    .AddField("Key", $"```\n{key.Code}\n```", false)
-                    .AddField("Producto", key.Product, true)
-                    .AddField("Plan", key.Duration, true)
-                    .WithColor(new Color(0x89, 0x2B, 0xE2))
-                    .WithCurrentTimestamp();
-
-                if (!string.IsNullOrWhiteSpace(customMessage))
-                    embed.WithDescription(customMessage);
-
-                await dm.SendMessageAsync(embed: embed.Build());
-                return true;
-            }
-            catch
-            {
-                return false;
-            }
-        }
-
-        private async Task DispatchConnectorNoticeAsync(Dictionary<string, string> settings, string title, string description, uint colorHex)
-        {
-            var chRaw = settings.GetValueOrDefault("log_channel_id", "");
-            if (ulong.TryParse(chRaw, out var chId) && chId != 0 && _client.GetChannel(chId) is IMessageChannel ch)
-            {
-                try
-                {
-                    var embed = new EmbedBuilder()
-                        .WithTitle(title)
-                        .WithDescription(description)
-                        .WithColor(new Color(colorHex))
-                        .WithCurrentTimestamp()
-                        .Build();
-                    await ch.SendMessageAsync(embed: embed);
-                }
-                catch { }
-            }
-
-            var wh = settings.GetValueOrDefault("webhook_url", "");
-            if (!string.IsNullOrWhiteSpace(wh))
-            {
-                await SendWebhookNotificationAsync(wh, title, description, (int)colorHex);
-            }
-        }
-
-        private static async Task<bool> SendWebhookNotificationAsync(string webhookUrl, string title, string description, int color)
-        {
-            if (string.IsNullOrWhiteSpace(webhookUrl)) return false;
-            try
-            {
-                var payload = JsonSerializer.Serialize(new
-                {
-                    embeds = new[]
-                    {
-                        new
-                        {
-                            title,
-                            description,
-                            color,
-                            timestamp = DateTime.UtcNow.ToString("O")
-                        }
-                    }
-                });
-                using var content = new StringContent(payload, Encoding.UTF8, "application/json");
-                using var res = await Http.PostAsync(webhookUrl, content);
-                return res.IsSuccessStatusCode;
-            }
-            catch
-            {
-                return false;
             }
         }
 
@@ -2272,8 +1416,665 @@ namespace NiceTryBot.Services
 
         private string LoginPage(HttpListenerContext ctx, string? error = null)
         {
+            var errorHtml = string.IsNullOrWhiteSpace(error)
+                ? ""
+                : $"<div class='alert error'>{WebUtility.HtmlEncode(error)}</div>";
+
             var callbackUrl = GetPublicBaseUrl(ctx) + "/panel/callback";
-            return PanelHtmlBuilder.LoginPage(callbackUrl, IsDiscordOAuthConfigured(), _passwordHashes.Count > 0, error);
+            var oauthReady = IsDiscordOAuthConfigured();
+            var oauthSection = oauthReady
+                ? "<a class='discord-btn' href='/panel/login/discord'>" +
+                  "<svg width='20' height='20' viewBox='0 0 24 24' fill='currentColor'><path d='M20.317 4.37a19.791 19.791 0 0 0-4.885-1.515.074.074 0 0 0-.079.037c-.21.375-.444.864-.608 1.25a18.27 18.27 0 0 0-5.487 0 12.64 12.64 0 0 0-.617-1.25.077.077 0 0 0-.079-.037A19.736 19.736 0 0 0 3.677 4.37a.07.07 0 0 0-.032.027C.533 9.046-.32 13.58.099 18.057a.082.082 0 0 0 .031.057 19.9 19.9 0 0 0 5.993 3.03.078.078 0 0 0 .084-.028c.462-.63.874-1.295 1.226-1.994.021-.041.001-.09-.041-.106a13.107 13.107 0 0 1-1.872-.892.077.077 0 0 1-.008-.128 10.2 10.2 0 0 0 .372-.292.074.074 0 0 1 .077-.01c3.928 1.793 8.18 1.793 12.062 0a.074.074 0 0 1 .078.01c.12.098.246.198.373.292a.077.077 0 0 1-.006.127 12.299 12.299 0 0 1-1.873.892.077.077 0 0 0-.041.107c.36.698.772 1.362 1.225 1.993a.076.076 0 0 0 .084.028 19.839 19.839 0 0 0 6.002-3.03.077.077 0 0 0 .032-.054c.5-5.177-.838-9.674-3.549-13.66a.061.061 0 0 0-.031-.028z'/></svg>" +
+                  "Entrar con Discord</a>"
+                : $"<div class='alert warn'>Falta configurar <code>DISCORD_CLIENT_SECRET</code> en Railway.<br><small>Redirect URI para Discord Developer Portal:<br><code>{WebUtility.HtmlEncode(callbackUrl)}</code></small></div>";
+
+            var passwordForm = _passwordHashes.Count > 0
+                ? "<details class='fallback'><summary>Acceso alternativo con contraseña</summary>" +
+                  "<form method='post' action='/panel/login'>" +
+                  "<label for='username'>Usuario</label><input id='username' name='username' autocomplete='username' required>" +
+                  "<label for='password'>Contraseña</label><input id='password' name='password' type='password' autocomplete='current-password' required>" +
+                  "<button type='submit'>Entrar</button></form></details>"
+                : "";
+
+            return "<!doctype html><html lang='es'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+                "<title>Senza Key Panel · Acceso Privado</title>" +
+                "<style>*{box-sizing:border-box}body{background:radial-gradient(circle at top,#1b1332,#09090f 60%);color:#e5e7eb;font-family:'Segoe UI',system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:20px}" +
+                ".card{width:min(420px,100%);background:#12121d;border:1px solid #2b2640;border-radius:18px;padding:30px;box-shadow:0 24px 60px rgba(0,0,0,.55)}" +
+                ".badge{display:inline-block;padding:4px 10px;border-radius:999px;background:#24193f;color:#c4b5fd;font-size:12px;font-weight:600;margin-bottom:14px}" +
+                "h1{color:#f5f3ff;font-size:24px;margin:0 0 8px}p{color:#9ca3af;font-size:14px;line-height:1.5;margin:0 0 20px}" +
+                ".discord-btn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;padding:13px 16px;background:#5865F2;color:#fff;text-decoration:none;border-radius:10px;font-weight:600;font-size:15px;transition:.15s}" +
+                ".discord-btn:hover{background:#4752c4}.alert{padding:12px 14px;border-radius:10px;font-size:13px;margin-bottom:16px;line-height:1.45}" +
+                ".alert.error{background:#2d151b;border:1px solid #7f1d1d;color:#fecaca}.alert.warn{background:#292014;border:1px solid #854d0e;color:#fde68a}" +
+                "code{background:#09090f;padding:2px 6px;border-radius:4px;word-break:break-all}.fallback{margin-top:18px;border-top:1px solid #242436;padding-top:14px;color:#9ca3af;font-size:13px}" +
+                "label{display:block;margin:12px 0 6px;color:#d1d5db}input{width:100%;padding:10px;border:1px solid #312e47;border-radius:8px;background:#09090f;color:#fff}" +
+                "button{width:100%;margin-top:14px;padding:10px;background:#7c3aed;color:#fff;border:0;border-radius:8px;font-weight:600;cursor:pointer}.foot{margin-top:18px;font-size:12px;color:#6b7280;text-align:center}</style>" +
+                "</head><body><main class='card'><span class='badge'>Privado · Solo 2 cuentas autorizadas</span>" +
+                "<h1>Senza Key Panel</h1><p>Inicia sesión con tu cuenta de Discord autorizada para gestionar todas las keys, usuarios y licencias online.</p>" +
+                errorHtml + oauthSection + passwordForm +
+                "<div class='foot'>Acceso restringido por Discord ID</div></main></body></html>";
+        }
+
+        private static string ForbiddenPage(string username, ulong discordId)
+        {
+            return "<!doctype html><html lang='es'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>" +
+                "<title>Acceso Denegado · Senza Key Panel</title>" +
+                "<style>body{background:#09090f;color:#e5e7eb;font-family:'Segoe UI',system-ui,sans-serif;display:grid;place-items:center;min-height:100vh;margin:0;padding:20px}" +
+                ".card{max-width:440px;background:#12121d;border:1px solid #7f1d1d;border-radius:16px;padding:28px;text-align:center}" +
+                "h1{color:#fca5a5;margin:0 0 10px;font-size:22px}p{color:#9ca3af;line-height:1.5}code{background:#1c1c2a;padding:3px 7px;border-radius:5px;color:#f3f4f6}" +
+                "a{display:inline-block;margin-top:16px;padding:10px 16px;background:#27273a;color:#fff;text-decoration:none;border-radius:8px}</style></head><body>" +
+                $"<div class='card'><h1>Acceso denegado</h1><p>La cuenta <b>@{WebUtility.HtmlEncode(username)}</b> (<code>{discordId}</code>) no está en la lista privada de propietarios autorizados.</p>" +
+                "<a href='/panel'>Volver</a></div></body></html>";
+        }
+
+        private string PanelPage(PanelSession session)
+        {
+            var csrf = WebUtility.HtmlEncode(session.CsrfToken);
+            return """"
+<!doctype html>
+<html lang='es'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width,initial-scale=1'>
+<meta name='csrf-token' content='__CSRF__'>
+<title>Senza Key Panel · Control Privado</title>
+<style>
+:root{--bg:#09090f;--card:#12121d;--card2:#181827;--border:#26263b;--text:#f3f4f6;--muted:#9ca3af;--accent:#7c3aed;--accent2:#a78bfa;--green:#22c55e;--amber:#f59e0b;--red:#ef4444;--blue:#3b82f6}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:'Segoe UI',system-ui,-apple-system,sans-serif}
+.wrap{max-width:1440px;margin:0 auto;padding:20px}
+header{display:flex;flex-wrap:wrap;gap:14px;justify-content:space-between;align-items:center;padding:16px 20px;background:var(--card);border:1px solid var(--border);border-radius:16px;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:12px}
+.logo{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#7c3aed,#4f46e5);display:grid;place-items:center;font-weight:800;font-size:18px;color:#fff}
+.brand h1{margin:0;font-size:19px;color:#f5f3ff}
+.brand small{color:var(--muted);font-size:12px;display:flex;align-items:center;gap:6px}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block;background:var(--amber)}
+.dot.on{background:var(--green)}
+.top-right{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.me-pill{display:flex;align-items:center;gap:8px;background:var(--card2);border:1px solid var(--border);padding:6px 12px 6px 6px;border-radius:999px;font-size:13px}
+.me-pill img{width:28px;height:28px;border-radius:50%;object-fit:cover}
+button,.btn{background:var(--accent);color:#fff;border:0;padding:9px 13px;border-radius:9px;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px;transition:.15s}
+button:hover,.btn:hover{filter:brightness(1.1)}
+.btn-ghost{background:var(--card2);border:1px solid var(--border);color:#e5e7eb}
+.btn-danger{background:#dc2626}
+.btn-warn{background:#b45309}
+.btn-green{background:#15803d}
+.btn-sm{padding:6px 9px;font-size:12px;border-radius:7px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
+.stat{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 16px;cursor:pointer;transition:.15s}
+.stat:hover{border-color:var(--accent2)}
+.stat.active-filter{border-color:var(--accent2);background:#1b1630}
+.stat .label{font-size:12px;color:var(--muted)}
+.stat .val{font-size:24px;font-weight:700;margin-top:4px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:18px;margin-bottom:18px}
+.gen-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;align-items:end}
+label.fld{display:block;font-size:12px;color:var(--muted);margin-bottom:5px}
+input,select,textarea{width:100%;padding:9px 11px;background:#09090f;border:1px solid var(--border);border-radius:9px;color:#fff;font-size:13px}
+.filters{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px}
+.filters input{flex:1 1 260px}
+.filters select{flex:0 1 165px}
+.table-wrap{overflow-x:auto;border:1px solid var(--border);border-radius:12px}
+table{width:100%;border-collapse:collapse;min-width:1050px}
+th,td{padding:11px 12px;border-bottom:1px solid #1f1f30;text-align:left;font-size:13px;vertical-align:middle}
+th{background:var(--card2);color:#c4b5fd;font-weight:600;white-space:nowrap}
+tr:hover td{background:#151524}
+code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,monospace;font-size:12px;color:#e9d5ff}
+.badge{display:inline-flex;align-items:center;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700}
+.st-active{background:#143321;color:#86efac}
+.st-pending{background:#192842;color:#93c5fd}
+.st-unclaimed{background:#2b2312;color:#fcd34d}
+.st-expired{background:#2d1a10;color:#fdba74}
+.st-banned{background:#341419;color:#fca5a5}
+.user-cell{display:flex;align-items:center;gap:9px;min-width:190px}
+.user-cell img{width:32px;height:32px;border-radius:50%;object-fit:cover;background:#1f1f30;flex-shrink:0}
+.user-meta{line-height:1.25}
+.user-meta b{display:block;font-size:13px}
+.user-meta small{color:var(--muted);font-size:11px}
+.actions{display:flex;flex-wrap:wrap;gap:5px}
+.generated-box{margin-top:12px;padding:12px;background:#151127;border:1px solid #4c1d95;border-radius:10px;display:none}
+.toast{position:fixed;right:20px;bottom:20px;background:#1f1b33;border:1px solid var(--accent2);color:#fff;padding:11px 16px;border-radius:10px;font-size:13px;z-index:99;display:none;box-shadow:0 12px 30px rgba(0,0,0,.5)}
+.modal-bg{position:fixed;inset:0;background:rgba(0,0,0,.72);display:none;align-items:center;justify-content:center;padding:18px;z-index:50}
+.modal{width:min(860px,100%);max-height:90vh;overflow-y:auto;background:var(--card);border:1px solid var(--border);border-radius:18px;padding:22px}
+.modal-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
+.detail-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
+.subcard{background:#0d0d16;border:1px solid var(--border);border-radius:12px;padding:14px}
+.subcard h3{margin:0 0 10px;font-size:14px;color:#c4b5fd}
+.kv{display:grid;grid-template-columns:130px 1fr;gap:6px 10px;font-size:13px;margin-bottom:8px}
+.kv span:first-child{color:var(--muted)}
+.role-pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;border:1px solid #32324d;margin:2px 4px 2px 0;background:#161626}
+.row-form{display:flex;gap:8px;margin-top:8px;flex-wrap:wrap}
+.row-form input{flex:1 1 120px}
+</style>
+</head>
+<body>
+<div class='wrap'>
+  <header>
+    <div class='brand'>
+      <div class='logo'>S</div>
+      <div>
+        <h1>Senza Key Panel</h1>
+        <small><span id='botDot' class='dot'></span> <span id='botStatus'>Conectando...</span></small>
+      </div>
+    </div>
+    <div class='top-right'>
+      <div class='me-pill'><img id='meAvatar' src='' alt=''><div><b id='meName'>Cargando...</b> <span id='meId' style='color:#9ca3af;font-size:11px'></span></div></div>
+      <button class='btn-ghost' onclick='loadData()'>Actualizar</button>
+      <a class='btn btn-ghost' href='/api/panel/export'>Exportar JSON</a>
+      <a class='btn btn-ghost' href='/api/panel/backup-db'>Backup .DB</a>
+      <button class='btn-ghost' onclick="document.getElementById('importDbFile').click()">Importar .DB</button>
+      <input id='importDbFile' type='file' accept='.db,.sqlite,.sqlite3' style='display:none' onchange='importDb(this)'>
+      <button class='btn-ghost' onclick='logout()'>Cerrar sesión</button>
+    </div>
+  </header>
+
+  <section class='stats' id='statsGrid'></section>
+
+  <section class='card'>
+    <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:12px'>
+      <strong style='font-size:15px'>Exes · Auto-update</strong>
+      <small style='color:var(--muted)'>Sube el senza.exe nuevo; los Customers se actualizan solos al abrirlo</small>
+    </div>
+    <div class='gen-grid'>
+      <div><label class='fld'>Versión (ej: 1.0.3)</label><input id='exeVersion' placeholder='1.0.3'></div>
+      <div><label class='fld'>Archivo .exe</label><input id='exeFile' type='file' accept='.exe'></div>
+      <div><button style='width:100%' onclick='uploadExe()'>+ Subir exe</button></div>
+    </div>
+    <div id='exeMsg' style='margin-top:10px;font-size:13px;color:var(--muted)'></div>
+    <div id='exeList' style='margin-top:12px'></div>
+  </section>
+
+  <section class='card'>
+    <div style='display:flex;justify-content:space-between;align-items:center;margin-bottom:12px'>
+      <strong style='font-size:15px'>Generar nuevas keys en la base de datos</strong>
+      <small style='color:var(--muted)'>Se guardan al instante en SQLite</small>
+    </div>
+    <div class='gen-grid'>
+      <div><label class='fld'>Producto</label><select id='genProduct'><option value='Rob Run'>Rob Run</option><option value='Spoofer'>Temp Spoofer</option></select></div>
+      <div><label class='fld'>Plan / Duración</label><select id='genDuration'><option value='Day'>1 Day</option><option value='Week'>1 Week</option><option value='Month'>1 Month</option><option value='LFT'>Lifetime (LFT)</option></select></div>
+      <div><label class='fld'>Cantidad (1-25)</label><input id='genQty' type='number' min='1' max='25' value='1'></div>
+      <div><label class='fld'>Discord ID cliente (opcional)</label><input id='genAssign' placeholder='Ej: 272526440824832000'></div>
+      <div><label class='fld'>Enviar a canal Discord (opcional)</label><select id='genChannel'><option value=''>Solo base de datos</option></select></div>
+      <div><label class='fld'>Nota (opcional)</label><input id='genNotes' placeholder='Ej: Ticket #42 / PayPal'></div>
+      <div><button style='width:100%' onclick='generateKeys()'>+ Generar Key(s)</button></div>
+    </div>
+    <div class='generated-box' id='generatedBox'></div>
+  </section>
+
+  <section class='card'>
+    <div class='filters'>
+      <input id='searchInput' placeholder='Buscar por key, usuario Discord, ID, IP, HWID, nota o creador...' oninput='renderTable()'>
+      <select id='statusFilter' onchange='renderTable()'>
+        <option value=''>Todos los estados</option>
+        <option value='active'>Activas</option>
+        <option value='pending'>Sin activar en loader</option>
+        <option value='unclaimed'>Sin reclamar</option>
+        <option value='expired'>Caducadas</option>
+        <option value='banned'>Baneadas</option>
+      </select>
+      <select id='productFilter' onchange='renderTable()'>
+        <option value=''>Todos los productos</option>
+        <option value='Rob Run'>Rob Run</option>
+        <option value='Spoofer'>Temp Spoofer</option>
+      </select>
+      <select id='planFilter' onchange='renderTable()'>
+        <option value=''>Todos los planes</option>
+        <option value='Day'>Day</option>
+        <option value='Week'>Week</option>
+        <option value='Month'>Month</option>
+        <option value='LFT'>LFT</option>
+      </select>
+    </div>
+    <div class='table-wrap'>
+      <table>
+        <thead>
+          <tr>
+            <th>Key</th>
+            <th>Producto / Plan</th>
+            <th>Estado / Restante</th>
+            <th>Usuario Discord</th>
+            <th>Conexión / IP</th>
+            <th>HWID</th>
+            <th>Fechas (UTC)</th>
+            <th>Acciones</th>
+          </tr>
+        </thead>
+        <tbody id='keysBody'></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<div class='modal-bg' id='detailModal' onclick='if(event.target===this)closeModal()'>
+  <div class='modal'>
+    <div class='modal-head'>
+      <h2 style='margin:0;font-size:18px' id='modalTitle'>Detalle de Key</h2>
+      <button class='btn-ghost btn-sm' onclick='closeModal()'>Cerrar</button>
+    </div>
+    <div id='modalBody'></div>
+  </div>
+</div>
+
+<div class='toast' id='toast'></div>
+
+<script>
+const csrf = document.querySelector('meta[name=csrf-token]').content;
+let stateData = { keys: [], stats: {}, me: {}, bot: {} };
+let quickStatus = '';
+let onlineOnly = false;
+let activeModalCode = null;
+
+function esc(v){
+  return String(v ?? '').replace(/[&<>\x22\x27]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\x22':'&quot;','\x27':'&#39;'}[c]));
+}
+
+function fmtDate(iso){
+  if(!iso) return '—';
+  const d = new Date(iso);
+  if(isNaN(d)) return esc(iso);
+  return d.toISOString().replace('T',' ').slice(0,16) + ' UTC';
+}
+
+function toast(msg){
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  clearTimeout(toast._tm);
+  toast._tm = setTimeout(()=> t.style.display='none', 3200);
+}
+
+function copyText(txt){
+  navigator.clipboard.writeText(txt).then(()=>toast('Copiado: ' + txt));
+}
+
+async function apiPost(url, payload){
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type':'application/json','X-CSRF-Token':csrf},
+    body: JSON.stringify(payload)
+  });
+  if(r.status === 401){ location.href='/panel'; return null; }
+  return await r.json();
+}
+
+async function loadExes(){
+  const box = document.getElementById('exeList');
+  if(!box) return;
+  const r = await fetch('/api/panel/exes', { cache:'no-store' });
+  if(r.status === 401){ location.href='/panel'; return; }
+  const list = await r.json();
+  if(!list.length){ box.innerHTML = "<small style='color:var(--muted)'>No hay exes subidos.</small>"; return; }
+  box.innerHTML = list.map(x =>
+    "<div style='display:flex;gap:10px;align-items:center;padding:8px 0;border-top:1px solid var(--line)'>" +
+      "<b>" + x.version + "</b>" +
+      "<span style='color:var(--muted);font-size:12px'>" + (x.fileName||'senza.exe') + " · " + Math.round(x.size/1024) + " KB</span>" +
+      "<code style='font-size:10px;color:var(--muted)'>" + (x.sha256||'').slice(0,16) + "</code>" +
+      "<button class='btn btn-ghost' onclick=\"deleteExe('" + x.version + "')\">Eliminar</button>" +
+    "</div>").join('');
+}
+
+async function uploadExe(){
+  const msg = document.getElementById('exeMsg');
+  const ver = (document.getElementById('exeVersion').value||'').trim();
+  const file = document.getElementById('exeFile').files[0];
+  if(!ver || !file){ msg.textContent = 'Pon versión y selecciona el .exe.'; return; }
+  msg.textContent = 'Subiendo ' + file.name + '...';
+  const r = await fetch('/api/panel/exes/upload', {
+    method:'POST',
+    headers:{'Content-Type':'application/octet-stream','X-CSRF-Token':csrf,
+             'X-Exe-Version':ver,'X-Exe-Name':file.name},
+    body: await file.arrayBuffer()
+  });
+  const j = await r.json().catch(()=>({ok:false,error:'Bad response'}));
+  msg.textContent = j.ok ? ('Subido ' + ver + ' · ' + Math.round(j.size/1024) + ' KB') : ('Error: ' + (j.error||'upload failed'));
+  if(j.ok) await loadExes();
+}
+
+async function deleteExe(ver){
+  await apiPost('/api/panel/exes/delete', { version: ver });
+  await loadExes();
+}
+
+async function loadData(){
+  const r = await fetch('/api/panel/keys', { cache: 'no-store' });
+  if(r.status === 401){ location.href='/panel'; return; }
+  const data = await r.json();
+  stateData = data;
+  loadExes();
+
+  document.getElementById('meName').textContent = data.me.globalName || data.me.username || 'Admin';
+  document.getElementById('meId').textContent = data.me.discordId && data.me.discordId !== '0' ? '(' + data.me.discordId + ')' : '';
+  const av = document.getElementById('meAvatar');
+  if(data.me.avatarUrl){ av.src = data.me.avatarUrl; av.style.display='block'; } else { av.style.display='none'; }
+
+  const dot = document.getElementById('botDot');
+  dot.className = 'dot' + (data.bot.ready ? ' on' : '');
+  const guildTxt = (data.bot.guilds || []).map(g => g.name + ' (' + g.memberCount + ')').join(', ');
+  document.getElementById('botStatus').textContent = (data.bot.ready ? 'Bot online: ' : 'Bot conectando: ') + (data.bot.botTag || '') + (guildTxt ? ' · ' + guildTxt : '');
+
+  syncSelectOptions('genChannel', (data.bot.channels || []).map(c => [c.id, c.name]), 'Solo base de datos');
+  const uniqueProds = [...new Set(['Rob Run', 'Spoofer', ...(data.keys || []).map(k => k.product).filter(Boolean)])];
+  syncSelectOptions('productFilter', uniqueProds.map(p => [p, p]), 'Todos los productos');
+  const uniquePlans = [...new Set(['Day', 'Week', 'Month', 'LFT', ...(data.keys || []).map(k => k.duration).filter(Boolean)])];
+  syncSelectOptions('planFilter', uniquePlans.map(p => [p, p]), 'Todos los planes');
+
+  renderStats();
+  renderTable();
+  if(activeModalCode){
+    const found = stateData.keys.find(k => k.code === activeModalCode);
+    if(found) openModal(activeModalCode); else closeModal();
+  }
+}
+
+function syncSelectOptions(id, pairs, emptyLabel){
+  const el = document.getElementById(id);
+  if(!el) return;
+  const prev = el.value;
+  el.innerHTML = `<option value=''>${esc(emptyLabel)}</option>` +
+    pairs.map(([v, l]) => `<option value='${esc(v)}'>${esc(l)}</option>`).join('');
+  if([...el.options].some(o => o.value === prev)) el.value = prev;
+}
+
+function fmtRel(iso){
+  if(!iso) return 'Sin conexiones';
+  const d = new Date(iso);
+  if(isNaN(d)) return esc(iso);
+  const sec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if(sec < 60) return 'Hace ' + sec + 's';
+  if(sec < 3600) return 'Hace ' + Math.floor(sec / 60) + 'm';
+  if(sec < 86400) return 'Hace ' + Math.floor(sec / 3600) + 'h';
+  return 'Hace ' + Math.floor(sec / 86400) + 'd';
+}
+
+function discordStatusText(st){
+  const map = { Online:'🟢 Discord Online', Idle:'🌙 Discord Ausente', DoNotDisturb:'⛔ No molestar', AFK:'🌙 AFK', Offline:'⚫ Discord Offline', Invisible:'⚫ Invisible' };
+  return map[st] || '';
+}
+
+function setQuickFilter(st){
+  if(st === '__online__'){
+    onlineOnly = !onlineOnly;
+    quickStatus = '';
+    document.getElementById('statusFilter').value = '';
+  } else {
+    onlineOnly = false;
+    quickStatus = (quickStatus === st) ? '' : st;
+    document.getElementById('statusFilter').value = quickStatus;
+  }
+  renderStats();
+  renderTable();
+}
+
+function renderStats(){
+  const s = stateData.stats || {};
+  const cards = [
+    ['Total Keys', s.total ?? 0, ''],
+    ['Conectados ahora', s.onlineNow ?? 0, '__online__'],
+    ['Activas', s.active ?? 0, 'active'],
+    ['Sin activar', s.pending ?? 0, 'pending'],
+    ['Sin reclamar', s.unclaimed ?? 0, 'unclaimed'],
+    ['Caducadas', s.expired ?? 0, 'expired'],
+    ['Baneadas', s.banned ?? 0, 'banned'],
+    ['HWID vinculado', s.hwidBound ?? 0, '']
+  ];
+  document.getElementById('statsGrid').innerHTML = cards.map(([label, val, st]) => {
+    const active = (st === '__online__' && onlineOnly) || (st && st !== '__online__' && quickStatus === st);
+    return `<div class='stat ${active ? 'active-filter' : ''}' onclick="setQuickFilter('${st}')"><div class='label'>${esc(label)}</div><div class='val'>${val}</div></div>`;
+  }).join('');
+}
+
+function statusBadge(k){
+  const labels = { active:'Activa', pending:'Sin activar', unclaimed:'Sin reclamar', expired:'Caducada', banned:'Baneada' };
+  return `<span class='badge st-${esc(k.status)}'>${labels[k.status] || esc(k.status)}</span>`;
+}
+
+function renderTable(){
+  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+  const st = document.getElementById('statusFilter').value;
+  const prod = document.getElementById('productFilter').value;
+  const plan = document.getElementById('planFilter').value;
+
+  const filtered = (stateData.keys || []).filter(k => {
+    if(onlineOnly && !k.isOnline) return false;
+    if(st && k.status !== st) return false;
+    if(prod && k.product.toLowerCase() !== prod.toLowerCase()) return false;
+    if(plan && k.duration.toLowerCase() !== plan.toLowerCase()) return false;
+    if(q){
+      const du = k.discordUser || {};
+      const hay = [k.code, k.product, k.duration, k.hwid, k.lastIp, k.ipHistory, k.notes, k.createdByName, k.claimedByDiscordId, du.username, du.globalName, du.nickname, du.id].join(' ').toLowerCase();
+      if(!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const body = document.getElementById('keysBody');
+  if(!filtered.length){
+    body.innerHTML = `<tr><td colspan='8' style='text-align:center;color:#9ca3af;padding:28px'>No hay keys que coincidan con el filtro.</td></tr>`;
+    return;
+  }
+
+  body.innerHTML = filtered.map(k => {
+    const du = k.discordUser;
+    const userHtml = du
+      ? `<div class='user-cell'>
+           <img src='${esc(du.avatarUrl)}' alt=''>
+           <div class='user-meta'>
+             <b>${esc(du.globalName || du.username || du.id)}</b>
+             <small>@${esc(du.username || 'desconocido')} · <code>${esc(du.id)}</code></small>
+             <small>${du.inGuild ? (du.hasCustomerRole ? '✅ Customer' : 'En servidor') : 'Fuera del servidor'} · ${du.ticketCount} tickets · ${du.vouchCount} vouches</small>
+           </div>
+         </div>`
+      : `<span style='color:#9ca3af'>Sin reclamar</span>`;
+
+    const hwidShort = k.hwid ? (k.hwid.length > 22 ? k.hwid.slice(0,22) + '…' : k.hwid) : '';
+    const hwidHtml = k.hwid
+      ? `<code title='${esc(k.hwid)}' style='cursor:pointer' onclick="copyText('${esc(k.hwid)}')">${esc(hwidShort)}</code>`
+      : `<span style='color:#6b7280'>Sin vincular</span>`;
+
+    const banBtn = k.banned
+      ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban')">Desbanear</button>`
+      : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban')">Banear</button>`;
+
+    const dsTxt = du ? discordStatusText(du.discordStatus) : '';
+    const connBadge = k.loaderOnline
+      ? `<span class='badge st-active'>🟢 Conectado (Loader)</span>`
+      : (k.lastVerifiedAtUtc
+        ? `<span style='font-size:12px;color:#d1d5db'>${esc(fmtRel(k.lastVerifiedAtUtc))}</span>`
+        : `<span style='font-size:12px;color:#6b7280'>Sin conexiones</span>`);
+    const ipHtml = k.lastIp
+      ? `<div style='margin-top:4px'><code style='cursor:pointer' title='Copiar IP' onclick="copyText('${esc(k.lastIp)}')">${esc(k.lastIp)}</code>${k.ipBanned ? ` <span class='badge st-banned'>IP Ban</span>` : ''}</div>`
+      : `<div style='font-size:11px;color:#6b7280;margin-top:3px'>Sin IP registrada</div>`;
+    const dsHtml = dsTxt ? `<div style='font-size:11px;color:#9ca3af;margin-top:3px'>${esc(dsTxt)}</div>` : '';
+
+    return `<tr>
+      <td>
+        <code style='cursor:pointer' onclick="copyText('${esc(k.code)}')">${esc(k.code)}</code>
+        ${k.notes ? `<div style='font-size:11px;color:#c4b5fd;margin-top:4px'>📝 ${esc(k.notes)}</div>` : ''}
+      </td>
+      <td><b>${esc(k.product)}</b><div style='color:#9ca3af;font-size:12px'>Plan: ${esc(k.duration)}</div></td>
+      <td>${statusBadge(k)}<div style='font-size:12px;color:#d1d5db;margin-top:4px'>${esc(k.remainingText)}</div></td>
+      <td>${userHtml}</td>
+      <td>${connBadge}${dsHtml}${ipHtml}</td>
+      <td>${hwidHtml}</td>
+      <td style='font-size:11px;color:#9ca3af'>
+        <div>Creada: ${fmtDate(k.createdAt)}</div>
+        <div>Activada: ${fmtDate(k.activatedAtUtc)}</div>
+        <div>Último uso: ${fmtDate(k.lastVerifiedAtUtc)}</div>
+      </td>
+      <td>
+        <div class='actions'>
+          <button class='btn-sm' onclick="openModal('${esc(k.code)}')">Ver todo</button>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','reset')">Reset HWID</button>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','add1d')">+1d</button>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','add7d')">+7d</button>
+          ${banBtn}
+          <button class='btn-danger btn-sm' onclick="confirmDelete('${esc(k.code)}')">Eliminar</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function generateKeys(){
+  const product = document.getElementById('genProduct').value;
+  const duration = document.getElementById('genDuration').value;
+  const quantity = parseInt(document.getElementById('genQty').value || '1', 10);
+  const assignDiscordId = document.getElementById('genAssign').value.trim();
+  const discordChannelId = document.getElementById('genChannel').value;
+  const notes = document.getElementById('genNotes').value.trim();
+
+  const res = await apiPost('/api/panel/generate', { product, duration, quantity, assignDiscordId, discordChannelId, notes });
+  if(!res) return;
+  if(!res.ok){ toast(res.error || 'Error al generar'); return; }
+
+  const box = document.getElementById('generatedBox');
+  box.style.display = 'block';
+  box.innerHTML = `<b>✅ Generadas (${res.keys.length}):</b> ` + res.keys.map(c => `<code style='cursor:pointer;margin:0 4px' onclick="copyText('${esc(c)}')">${esc(c)}</code>`).join(' ');
+  toast('Key(s) añadidas a la base de datos');
+  await loadData();
+}
+
+async function doAction(code, action, extra = {}){
+  const res = await apiPost('/api/panel/action', { key: code, action, ...extra });
+  if(!res) return;
+  toast(res.message || (res.ok ? 'Hecho' : 'Error'));
+  await loadData();
+}
+
+function confirmDelete(code){
+  if(!confirm('¿Eliminar permanentemente la key ' + code + ' de la base de datos?')) return;
+  doAction(code, 'delete');
+}
+
+function confirmDiscordBan(code, username){
+  if(!confirm('¿Banear del servidor de Discord a ' + (username || 'este usuario') + ' y bloquear su key e IP?')) return;
+  doAction(code, 'discord_ban');
+}
+
+function openModal(code){
+  const k = stateData.keys.find(x => x.code === code);
+  if(!k) return;
+  activeModalCode = code;
+  document.getElementById('modalTitle').textContent = 'Key: ' + k.code;
+  const du = k.discordUser;
+  const userOtherKeys = du ? stateData.keys.filter(x => x.discordUser && x.discordUser.id === du.id) : [];
+
+  const userSection = du ? `
+    <div class='subcard'>
+      <h3>Usuario de Discord</h3>
+      <div style='display:flex;align-items:center;gap:12px;margin-bottom:12px'>
+        <img src='${esc(du.avatarUrl)}' style='width:54px;height:54px;border-radius:50%'>
+        <div>
+          <div style='font-size:16px;font-weight:700'>${esc(du.globalName || du.username)}</div>
+          <div style='color:#9ca3af;font-size:13px'>@${esc(du.username)} · <code style='cursor:pointer' onclick="copyText('${esc(du.id)}')">${esc(du.id)}</code></div>
+        </div>
+      </div>
+      <div class='kv'>
+        <span>En servidor</span><span>${du.inGuild ? 'Sí (' + esc(du.guildName) + ')' : 'No encontrado en el servidor'}</span>
+        <span>Estado Discord</span><span>${esc(discordStatusText(du.discordStatus) || 'Activa ENABLE_PRESENCE_INTENT para ver presencia')}</span>
+        <span>Apodo</span><span>${esc(du.nickname || '—')}</span>
+        <span>Rol Customer</span><span>${du.hasCustomerRole ? '✅ Sí' : '❌ No'}</span>
+        <span>Cuenta creada</span><span>${fmtDate(du.accountCreatedUtc)}</span>
+        <span>Entró al servidor</span><span>${fmtDate(du.joinedAtUtc)}</span>
+        <span>Tickets</span><span>${du.ticketCount} total (${du.openTicketCount} abiertos)</span>
+        <span>Vouches</span><span>${du.vouchCount} (${du.avgStars || '—'} ⭐)</span>
+      </div>
+      <div style='margin-top:8px'>${(du.roles || []).map(r => `<span class='role-pill' style='border-color:${esc(r.color)}'>${esc(r.name)}</span>`).join('') || '<small style="color:#6b7280">Sin roles cargados</small>'}</div>
+      <div style='margin-top:12px'><strong style='font-size:12px;color:#c4b5fd'>Todas sus keys (${userOtherKeys.length}):</strong>
+        <div style='margin-top:6px;display:flex;flex-wrap:wrap;gap:6px'>${userOtherKeys.map(ok => `<code style='cursor:pointer' onclick="openModal('${esc(ok.code)}')">${esc(ok.code)} (${esc(ok.status)})</code>`).join('')}</div>
+      </div>
+    </div>`
+    : `<div class='subcard'><h3>Usuario de Discord</h3><p style='color:#9ca3af;font-size:13px'>Esta key todavía no ha sido reclamada por ningún usuario de Discord.</p></div>`;
+
+  document.getElementById('modalBody').innerHTML = `
+    <div class='detail-grid'>
+      <div class='subcard'>
+        <h3>Datos completos de la Key</h3>
+        <div class='kv'>
+          <span>Código</span><span><code style='cursor:pointer' onclick="copyText('${esc(k.code)}')">${esc(k.code)}</code></span>
+          <span>Producto</span><span>${esc(k.product)}</span>
+          <span>Plan</span><span>${esc(k.duration)}</span>
+          <span>Estado</span><span>${statusBadge(k)}</span>
+          <span>Restante</span><span>${esc(k.remainingText)}</span>
+          <span>HWID</span><span>${k.hwid ? `<code style='cursor:pointer' onclick="copyText('${esc(k.hwid)}')">${esc(k.hwid)}</code>` : 'Sin vincular'}</span>
+          <span>Creada</span><span>${fmtDate(k.createdAt)}</span>
+          <span>Creada por</span><span>${esc(k.createdByName || (k.createdByDiscordId !== '0' ? k.createdByDiscordId : 'Histórico'))}</span>
+          <span>Activada</span><span>${fmtDate(k.activatedAtUtc)}</span>
+          <span>Caduca</span><span>${fmtDate(k.expiresAtUtc)}</span>
+          <span>Último verify</span><span>${fmtDate(k.lastVerifiedAtUtc)} (${esc(fmtRel(k.lastVerifiedAtUtc))})</span>
+          <span>Conexión</span><span>${k.loaderOnline ? '🟢 Conectado en loader ahora' : '⚫ Desconectado del loader'}</span>
+          <span>Última IP</span><span>${k.lastIp ? `<code style='cursor:pointer' onclick="copyText('${esc(k.lastIp)}')">${esc(k.lastIp)}</code>${k.ipBanned ? ` <span class='badge st-banned'>Baneada</span>` : ''}` : 'Sin IP registrada'}</span>
+          <span>Historial IPs</span><span style='font-size:11px;word-break:break-all'>${esc(k.ipHistory || '—')}</span>
+          <span>Baneada</span><span>${k.banned ? 'Sí (' + fmtDate(k.bannedAtUtc) + ')' : 'No'}</span>
+        </div>
+        <div class='row-form'>
+          <input id='mDays' type='number' placeholder='Días (+/-)' value='0'>
+          <input id='mHours' type='number' placeholder='Horas (+/-)' value='0'>
+          <button class='btn-sm' onclick="doAction('${esc(k.code)}','add_time',{days:+document.getElementById('mDays').value,hours:+document.getElementById('mHours').value})">Ajustar tiempo</button>
+        </div>
+        <div class='row-form'>
+          <input id='mAssign' placeholder='Discord ID (0 para desvincular)' value='${esc(k.claimedByDiscordId !== '0' ? k.claimedByDiscordId : '')}'>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','assign_user',{discordId:document.getElementById('mAssign').value})">Asignar Discord ID</button>
+        </div>
+        <div class='row-form'>
+          <input id='mNotes' placeholder='Notas internas...' value='${esc(k.notes)}'>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','update_notes',{notes:document.getElementById('mNotes').value})">Guardar nota</button>
+        </div>
+        <div style='margin-top:12px;display:flex;flex-wrap:wrap;gap:6px'>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','reset')">Reset HWID</button>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','reset_activation')">Reiniciar activación</button>
+          ${k.banned ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban')">Desbanear</button>` : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban')">Banear Key</button>`}
+          ${k.lastIp ? (k.ipBanned ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban_ip',{ip:'${esc(k.lastIp)}'})">Desbanear IP</button>` : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban_ip',{ip:'${esc(k.lastIp)}'})">Banear IP</button>`) : ''}
+          ${du ? `<button class='btn-danger btn-sm' onclick="confirmDiscordBan('${esc(k.code)}','${esc(du.username || du.id)}')">Banear en Discord</button>` : ''}
+          <button class='btn-danger btn-sm' onclick="confirmDelete('${esc(k.code)}')">Eliminar</button>
+        </div>
+      </div>
+      ${userSection}
+    </div>`;
+
+  document.getElementById('detailModal').style.display = 'flex';
+}
+
+function closeModal(){
+  activeModalCode = null;
+  document.getElementById('detailModal').style.display = 'none';
+}
+
+async function importDb(input){
+  const file = input.files && input.files[0];
+  if(!file) return;
+  try{
+    const buf = await file.arrayBuffer();
+    const r = await fetch('/api/panel/import-db', {
+      method: 'POST',
+      headers: {'Content-Type':'application/octet-stream','X-CSRF-Token':csrf},
+      body: buf
+    });
+    const res = await r.json();
+    if(res.ok){
+      toast(`Importadas ${res.imported} keys (existentes: ${res.skipped})`);
+      await loadData();
+    }else{
+      toast(res.error || 'Error al importar .DB');
+    }
+  }catch(e){
+    toast('Error al subir .DB');
+  }finally{
+    input.value = '';
+  }
+}
+
+async function logout(){
+  await fetch('/panel/logout', { method:'POST', headers:{'X-CSRF-Token':csrf} });
+  location.href = '/panel';
+}
+
+loadData();
+setInterval(() => {
+  if(!activeModalCode && document.visibilityState === 'visible') loadData();
+}, 10000);
+</script>
+</body>
+</html>
+"""".Replace("__CSRF__", csrf);
         }
 
         private static async Task WriteTextAsync(HttpListenerResponse response, int statusCode, string text, string contentType, bool noStore = false)

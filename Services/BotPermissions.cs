@@ -13,6 +13,8 @@ namespace NiceTryBot.Services
         public const ulong OwnerRoleId = 1579626406747447497UL;
         public const ulong AdminRoleId = 1579627337597722776UL;
         public const ulong SupportRoleId = 1579667582938517594UL;
+        public const ulong TrialSupportRoleId = 1571606456170582136UL;
+        public const ulong CloseApproverUserId = 1420498394329124894UL;
 
         public static readonly ulong[] AllowedUserIds = new ulong[]
         {
@@ -26,10 +28,28 @@ namespace NiceTryBot.Services
             return AllowedUserIds.Contains(user.Id);
         }
 
+        public static bool IsFullStaff(IUser? user)
+        {
+            if (HasFullAccess(user)) return true;
+            if (user is Discord.WebSocket.SocketGuildUser guildUser)
+                return guildUser.Roles.Any(r => r.Id == OwnerRoleId || r.Id == AdminRoleId || r.Id == SupportRoleId);
+            return false;
+        }
+
+        public static bool IsTrialSupport(IUser? user)
+        {
+            return user is Discord.WebSocket.SocketGuildUser guildUser &&
+                   guildUser.Roles.Any(r => r.Id == TrialSupportRoleId);
+        }
+
+        public static bool CanAccessTickets(IUser? user)
+        {
+            return IsFullStaff(user) || IsTrialSupport(user);
+        }
+
         public static bool IsStaff(IUser? user)
         {
-            if (user == null) return false;
-            return AllowedUserIds.Contains(user.Id);
+            return CanAccessTickets(user);
         }
     }
 
