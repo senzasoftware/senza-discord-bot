@@ -77,6 +77,26 @@ namespace NiceTryBot
             _client.Log += LogAsync;
             _client.Disconnected += ex => LogAsync(new LogMessage(LogSeverity.Error, "Gateway", "Disconnected event", ex));
             _interactions.Log += LogAsync;
+            _interactions.SlashCommandExecuted += async (_, ctx, res) =>
+            {
+                if (!res.IsSuccess && !ctx.Interaction.HasResponded)
+                {
+                    var msg = string.IsNullOrWhiteSpace(res.ErrorReason)
+                        ? "❌ No se pudo ejecutar el comando."
+                        : res.ErrorReason;
+                    try { await ctx.Interaction.RespondAsync(msg, ephemeral: true); } catch { }
+                }
+            };
+            _interactions.ComponentCommandExecuted += async (_, ctx, res) =>
+            {
+                if (!res.IsSuccess && !ctx.Interaction.HasResponded)
+                {
+                    var msg = string.IsNullOrWhiteSpace(res.ErrorReason)
+                        ? "❌ No tienes permisos para esta acción."
+                        : res.ErrorReason;
+                    try { await ctx.Interaction.RespondAsync(msg, ephemeral: true); } catch { }
+                }
+            };
             _commands.Log += LogAsync;
             _client.Ready += ReadyAsync;
             var db = _services.GetRequiredService<DatabaseService>();

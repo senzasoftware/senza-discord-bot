@@ -14,6 +14,7 @@ namespace NiceTryBot.Services
         public const ulong AdminRoleId = 1579627337597722776UL;
         public const ulong SupportRoleId = 1579667582938517594UL;
         public const ulong TrialSupportRoleId = 1571606456170582136UL;
+        public const ulong LimitedStaffRoleId = 1571135319120674886UL;
         public const ulong CloseApproverUserId = 1420498394329124894UL;
 
         public static readonly ulong[] AllowedUserIds = new ulong[]
@@ -47,6 +48,14 @@ namespace NiceTryBot.Services
             return IsFullStaff(user) || IsTrialSupport(user);
         }
 
+        public static bool CanUseLimitedStaffCommands(IUser? user)
+        {
+            if (HasFullAccess(user)) return true;
+            if (user is IGuildUser guildUser)
+                return guildUser.RoleIds.Contains(LimitedStaffRoleId);
+            return false;
+        }
+
         public static bool IsStaff(IUser? user)
         {
             return CanAccessTickets(user);
@@ -76,6 +85,19 @@ namespace NiceTryBot.Services
             return Task.FromResult(BotPermissions.HasFullAccess(context.User)
                 ? Discord.Interactions.PreconditionResult.FromSuccess()
                 : Discord.Interactions.PreconditionResult.FromError("❌ No tienes permisos (requiere rol Owner, Admin o Administrador)."));
+        }
+    }
+
+    public sealed class RequireLimitedStaffSlashAttribute : Discord.Interactions.PreconditionAttribute
+    {
+        public override Task<Discord.Interactions.PreconditionResult> CheckRequirementsAsync(
+            IInteractionContext context,
+            ICommandInfo commandInfo,
+            IServiceProvider services)
+        {
+            return Task.FromResult(BotPermissions.CanUseLimitedStaffCommands(context.User)
+                ? Discord.Interactions.PreconditionResult.FromSuccess()
+                : Discord.Interactions.PreconditionResult.FromError("❌ No tienes permisos para usar este comando."));
         }
     }
 }

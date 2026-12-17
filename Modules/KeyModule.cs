@@ -25,7 +25,7 @@ namespace NiceTryBot.Modules
         }
 
         [SlashCommand("generatekey", "Generate a new key (Owner/Admin)")]
-        [RequireFullAccessSlash]
+        [RequireLimitedStaffSlash]
         public async Task GenerateKeyAsync()
         {
             var menu = new SelectMenuBuilder()
@@ -39,6 +39,7 @@ namespace NiceTryBot.Modules
         }
 
         [ComponentInteraction("key_type_select")]
+        [RequireLimitedStaffSlash]
         public async Task KeyTypeSelected(string[] values)
         {
             if (values.Length == 0) { await RespondAsync("No selection.", ephemeral: true); return; }
@@ -58,6 +59,7 @@ namespace NiceTryBot.Modules
         }
 
         [ComponentInteraction("key_duration_select")]
+        [RequireLimitedStaffSlash]
         public async Task KeyDurationSelected(string[] values)
         {
             if (values.Length == 0) { await RespondAsync("No selection.", ephemeral: true); return; }
@@ -223,7 +225,7 @@ namespace NiceTryBot.Modules
         }
 
         [SlashCommand("addtime", "Add days/hours to a key")]
-        [RequireFullAccessSlash]
+        [RequireLimitedStaffSlash]
         public async Task AddTimeAsync(
             [Summary("key", "The key to extend")] string key,
             [Summary("days", "Days to add")] int days = 0,

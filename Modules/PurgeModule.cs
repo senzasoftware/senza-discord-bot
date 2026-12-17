@@ -11,7 +11,7 @@ namespace NiceTryBot.Modules
     public class PurgeModule : InteractionModuleBase<SocketInteractionContext>
     {
         [SlashCommand("purge", "Elimina mensajes del canal")]
-        [RequireFullAccessSlash]
+        [RequireLimitedStaffSlash]
         public async Task PurgeAsync([Summary("tipo", "Qué purgar")] string tipo)
         {
             await DeferAsync(ephemeral: true);
