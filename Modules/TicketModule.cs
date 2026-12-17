@@ -74,28 +74,42 @@ namespace NiceTryBot.Modules
         internal static async Task SyncTrialSupportOverwritesAsync(DiscordSocketClient client, DatabaseService db)
         {
             int applied = 0;
+            var staffPerms = new OverwritePermissions(
+                viewChannel: PermValue.Allow,
+                sendMessages: PermValue.Allow,
+                attachFiles: PermValue.Allow,
+                readMessageHistory: PermValue.Allow,
+                manageMessages: PermValue.Allow);
+
             foreach (var t in db.GetAllTickets().Where(x => x.IsOpen))
             {
                 try
                 {
                     var guild = client.GetGuild(t.GuildId);
-                    var role = guild?.GetRole(BotPermissions.TrialSupportRoleId);
                     var channel = guild?.GetTextChannel(t.ChannelId);
-                    if (role == null || channel == null) continue;
-                    await channel.AddPermissionOverwriteAsync(role, new OverwritePermissions(
-                        viewChannel: PermValue.Allow,
-                        sendMessages: PermValue.Allow,
-                        attachFiles: PermValue.Allow,
-                        readMessageHistory: PermValue.Allow,
-                        manageMessages: PermValue.Allow));
-                    applied++;
+                    if (guild == null || channel == null) continue;
+
+                    bool touched = false;
+                    var trialRole = guild.GetRole(BotPermissions.TrialSupportRoleId);
+                    if (trialRole != null)
+                    {
+                        await channel.AddPermissionOverwriteAsync(trialRole, staffPerms);
+                        touched = true;
+                    }
+                    var staffRole = guild.GetRole(BotPermissions.LimitedStaffRoleId);
+                    if (staffRole != null)
+                    {
+                        await channel.AddPermissionOverwriteAsync(staffRole, staffPerms);
+                        touched = true;
+                    }
+                    if (touched) applied++;
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"trial support overwrite {t.ChannelId}: {ex.Message}");
+                    Console.Error.WriteLine($"ticket role overwrite {t.ChannelId}: {ex.Message}");
                 }
             }
-            Console.WriteLine($"Trial Support overwrites applied to {applied} open tickets.");
+            Console.WriteLine($"Staff/Trial Support overwrites applied to {applied} open tickets.");
         }
 
         internal static Embed BuildPanelEmbed()
@@ -393,6 +407,11 @@ namespace NiceTryBot.Modules
                         catOverwrites.Add(new Overwrite(BotPermissions.TrialSupportRoleId, PermissionTarget.Role,
                             new OverwritePermissions(viewChannel: PermValue.Allow)));
                     }
+                    if (Context.Guild.GetRole(BotPermissions.LimitedStaffRoleId) != null)
+                    {
+                        catOverwrites.Add(new Overwrite(BotPermissions.LimitedStaffRoleId, PermissionTarget.Role,
+                            new OverwritePermissions(viewChannel: PermValue.Allow)));
+                    }
 
                     var newCat = await Context.Guild.CreateCategoryChannelAsync(catName, props =>
                     {
@@ -432,6 +451,11 @@ namespace NiceTryBot.Modules
                 if (Context.Guild.GetRole(BotPermissions.TrialSupportRoleId) != null)
                 {
                     overwrites.Add(new Overwrite(BotPermissions.TrialSupportRoleId, PermissionTarget.Role,
+                        new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow, manageMessages: PermValue.Allow)));
+                }
+                if (Context.Guild.GetRole(BotPermissions.LimitedStaffRoleId) != null)
+                {
+                    overwrites.Add(new Overwrite(BotPermissions.LimitedStaffRoleId, PermissionTarget.Role,
                         new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow, manageMessages: PermValue.Allow)));
                 }
 
@@ -544,88 +568,131 @@ namespace NiceTryBot.Modules
             }
 
             /* Trial support can read/claim/work tickets, but closing needs the
-             * owner's explicit approval through a DM. */
+             * owner's explicit approval through a DM. Staff (including LimitedStaffRoleId)
+             * closes directly without approval. */
             if (trial && !isOwner && !fullStaff)
             {
-                s_pendingClose[Context.Channel.Id] = (Context.User.Id, DateTime.UtcNow.Ticks);
-                try
+                await DeferAsync(ephemeral: true);
+
+                var chId = Context.Channel.Id;
+                var chName = Context.Channel.Name;
+                var requester = Context.User;
+                s_pendingClose[chId] = (requester.Id, DateTime.UtcNow.Ticks);
+
+                var ask = new EmbedBuilder()
+                    .WithTitle("⏳ Cierre de ticket pendiente")
+                    .WithDescription(
+                        $"Trial support <@{requester.Id}> ({requester.Username}) quiere cerrar el ticket <#{chId}> (`#{chName}`).\n" +
+                        "Confirma con **CONFIRMAR** o rechaza con **NO**.")
+                    .WithColor(new Color(0x89, 0x2B, 0xE2))
+                    .WithFooter($"UTC {DateTime.UtcNow:yyyy-MM-dd HH:mm}")
+                    .Build();
+                var buttons = new ComponentBuilder()
+                    .WithButton("CONFIRMAR", $"ticket_close_approve_{chId}", ButtonStyle.Success)
+                    .WithButton("NO", $"ticket_close_deny_{chId}", ButtonStyle.Danger)
+                    .Build();
+
+                foreach (var ownerId in BotPermissions.AllowedUserIds)
                 {
-                    var owner = await Context.Client.GetUserAsync(BotPermissions.CloseApproverUserId);
-                    if (owner != null)
+                    try
                     {
+                        var owner = await Context.Client.GetUserAsync(ownerId);
+                        if (owner == null) continue;
                         var dm = await owner.CreateDMChannelAsync();
-                        var ask = new EmbedBuilder()
-                            .WithTitle("⏳ Cierre de ticket pendiente")
-                            .WithDescription(
-                                $"Trial support <@{Context.User.Id}> quiere cerrar el ticket <#{Context.Channel.Id}>.\n" +
-                                "Confirma con **CONFIRMAR** o rechaza con **NO**.")
-                            .WithColor(new Color(0x89, 0x2B, 0xE2))
-                            .Build();
-                        var buttons = new ComponentBuilder()
-                            .WithButton("CONFIRMAR", $"ticket_close_approve_{Context.Channel.Id}", ButtonStyle.Success)
-                            .WithButton("NO", $"ticket_close_deny_{Context.Channel.Id}", ButtonStyle.Danger)
-                            .Build();
                         await dm.SendMessageAsync(embed: ask, components: buttons);
                     }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"close approval DM failed ({ownerId}): {ex.Message}");
+                    }
                 }
-                catch (Exception ex)
-                {
-                    Console.Error.WriteLine($"close approval DM failed: {ex.Message}");
-                }
-                await RespondAsync("⏳ Solicitud enviada al owner. El ticket sigue abierto hasta que confirme / Request sent to owner, ticket stays open.", ephemeral: true);
+
+                await FollowupAsync("⏳ Solicitud enviada al owner. El ticket sigue abierto hasta que confirme / Request sent to owner, ticket stays open.", ephemeral: true);
                 return;
             }
 
-            MarkTicketClosed(Context.Channel.Id);
             var embed = new EmbedBuilder()
                 .WithDescription("🔒 Closing ticket in 5 seconds... / *Cerrando ticket en 5 segundos...*")
                 .WithColor(new Color(0x89, 0x2B, 0xE2))
                 .Build();
             await RespondAsync(embed: embed);
 
+            MarkTicketClosed(Context.Channel.Id);
+
             if (Context.Channel is SocketTextChannel textCh) ScheduleChannelDeletion(textCh);
+
+            var client = Context.Client;
+            var actor = Context.User;
+            var closedChId = Context.Channel.Id;
+            var closedChName = Context.Channel.Name;
+            var creatorLine = ticket != null ? $"\nCreador del ticket: <@{ticket.UserId}> · Tema: **{FormatSubject(ticket.Subject)}**" : string.Empty;
+            var roleTag = BotPermissions.HasFullAccess(actor)
+                ? "Owner"
+                : (fullStaff ? "Staff" : "Creador");
+
+            _ = Task.Run(() => BotPermissions.NotifyOwnerActionAsync(
+                client,
+                actor,
+                "🔒 Ticket cerrado",
+                $"Cerrado por **{roleTag}** sin necesidad de aprobación.\nCanal: <#{closedChId}> (`#{closedChName}`){creatorLine}"));
         }
 
         [ComponentInteraction("ticket_close_approve_*")]
         public async Task ApproveCloseAsync(string channelIdRaw)
         {
-            if (Context.User.Id != BotPermissions.CloseApproverUserId)
+            if (!BotPermissions.HasFullAccess(Context.User))
             {
                 await RespondAsync("❌ Solo el owner puede confirmar.", ephemeral: true);
                 return;
             }
+
+            await DeferAsync(ephemeral: true);
+
             if (!ulong.TryParse(channelIdRaw, out var channelId) ||
                 !s_pendingClose.TryRemove(channelId, out var pending) ||
                 DateTime.UtcNow.Ticks - pending.atUtc > TimeSpan.FromMinutes(30).Ticks)
             {
-                await RespondAsync("❌ Solicitud caducada o inexistente.", ephemeral: true);
+                await FollowupAsync("❌ Solicitud caducada o inexistente.", ephemeral: true);
                 return;
             }
 
+            var ticket = _db.GetTicketByChannel(channelId);
             MarkTicketClosed(channelId);
+            string chName = channelId.ToString();
             if (Context.Client.GetChannel(channelId) is SocketTextChannel textCh)
             {
+                chName = textCh.Name;
                 try
                 {
-                    await textCh.SendMessageAsync($"🔒 Ticket cerrado con la aprobación del owner <@{Context.User.Id}>.");
+                    await textCh.SendMessageAsync($"🔒 Ticket cerrado por <@{pending.requester}> con la aprobación de <@{Context.User.Id}>.");
                     ScheduleChannelDeletion(textCh);
                 }
                 catch { }
             }
-            await RespondAsync($"✅ Ticket <#{channelId}> confirmado. Se cerrará en 5 segundos.", ephemeral: true);
+            await FollowupAsync($"✅ Ticket <#{channelId}> confirmado. Se cerrará en 5 segundos.", ephemeral: true);
+
+            var client = Context.Client;
+            var approver = Context.User;
+            var creatorLine = ticket != null ? $"\nCreador del ticket: <@{ticket.UserId}> · Tema: **{FormatSubject(ticket.Subject)}**" : string.Empty;
+            _ = Task.Run(() => BotPermissions.NotifyOwnerActionAsync(
+                client,
+                approver,
+                "🔒 Ticket cerrado (Trial Support aprobado)",
+                $"Solicitado por Trial Support <@{pending.requester}> y aprobado por <@{approver.Id}>.\nCanal: <#{channelId}> (`#{chName}`){creatorLine}"));
         }
 
         [ComponentInteraction("ticket_close_deny_*")]
         public async Task DenyCloseAsync(string channelIdRaw)
         {
-            if (Context.User.Id != BotPermissions.CloseApproverUserId)
+            if (!BotPermissions.HasFullAccess(Context.User))
             {
                 await RespondAsync("❌ Solo el owner puede rechazar.", ephemeral: true);
                 return;
             }
+            await DeferAsync(ephemeral: true);
             if (ulong.TryParse(channelIdRaw, out var channelId))
                 s_pendingClose.TryRemove(channelId, out _);
-            await RespondAsync($"❌ Cierre rechazado para <#{channelIdRaw}>. El ticket sigue abierto.", ephemeral: true);
+            await FollowupAsync($"❌ Cierre rechazado para <#{channelIdRaw}>. El ticket sigue abierto.", ephemeral: true);
         }
 
         internal static async Task CloseOpenTicketsOnUserLeftAsync(DatabaseService db, SocketGuild guild, SocketUser user)

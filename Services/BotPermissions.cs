@@ -32,15 +32,21 @@ namespace NiceTryBot.Services
         public static bool IsFullStaff(IUser? user)
         {
             if (HasFullAccess(user)) return true;
-            if (user is Discord.WebSocket.SocketGuildUser guildUser)
-                return guildUser.Roles.Any(r => r.Id == OwnerRoleId || r.Id == AdminRoleId || r.Id == SupportRoleId);
+            if (user is IGuildUser guildUser)
+            {
+                return guildUser.RoleIds.Any(id =>
+                    id == OwnerRoleId ||
+                    id == AdminRoleId ||
+                    id == SupportRoleId ||
+                    id == LimitedStaffRoleId);
+            }
             return false;
         }
 
         public static bool IsTrialSupport(IUser? user)
         {
-            return user is Discord.WebSocket.SocketGuildUser guildUser &&
-                   guildUser.Roles.Any(r => r.Id == TrialSupportRoleId);
+            return user is IGuildUser guildUser &&
+                   guildUser.RoleIds.Contains(TrialSupportRoleId);
         }
 
         public static bool CanAccessTickets(IUser? user)

@@ -55,7 +55,10 @@ namespace NiceTryBot
 
             ForbiddenWordModule.Register(_client);
 
-            _interactions = new InteractionService(_client.Rest);
+            _interactions = new InteractionService(_client.Rest, new InteractionServiceConfig
+            {
+                DefaultRunMode = Discord.Interactions.RunMode.Async
+            });
             _commands = new CommandService();
 
             _services = new ServiceCollection()
