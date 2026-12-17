@@ -19,17 +19,42 @@ namespace NiceTryBot.Modules
         }
 
         [SlashCommand("reset", "Resetea el HWID de tu key (para cambiar de PC / spoofer)")]
-        public async Task ResetAsync()
+        public async Task ResetAsync(
+            [Summary("key", "Código de key (solo Owner/Admin; customers lo dejan vacío)")] string? keyCode = null)
         {
             var user = Context.User;
-            var keys = _keyService.GetKeysByUser(user.Id);
-            if (keys == null || keys.Count == 0)
+            Models.Key? key = null;
+
+            if (!string.IsNullOrWhiteSpace(keyCode))
             {
-                await RespondAsync("❌ No tienes ninguna key reclamada. Usa /keyinfo primero.", ephemeral: true);
-                return;
+                if (!BotPermissions.HasFullAccess(user))
+                {
+                    await RespondAsync("❌ Solo Owner/Admin pueden resetear la key de otro.", ephemeral: true);
+                    return;
+                }
+                key = _keyService.GetKeyInfo(keyCode);
+            }
+            else
+            {
+                var keys = _keyService.GetKeysByUser(user.Id)
+                    ?? _keyService.GetAllKeys().Where(k =>
+                        k.CreatedByDiscordId == user.Id || k.ClaimedByDiscordId == user.Id).ToList();
+                if (keys.Count == 0)
+                {
+                    /* Fallback: key assigned by Discord username. */
+                    var name = user.Username;
+                    keys = _keyService.GetAllKeys().Where(k =>
+                        !string.IsNullOrWhiteSpace(k.ClaimedByUsername) &&
+                        k.ClaimedByUsername.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
+                }
+                key = keys.FirstOrDefault(k => !k.Banned) ?? keys.FirstOrDefault();
             }
 
-            var key = keys.FirstOrDefault(k => !k.Banned) ?? keys.First();
+            if (key == null)
+            {
+                await RespondAsync("❌ No encontré tu key. Si es Owner/Admin, pasa el código: `/key reset key:SENZA-XXXX`.", ephemeral: true);
+                return;
+            }
             if (!_keyService.ResetHWID(key.Code))
             {
                 await RespondAsync("❌ No se pudo resetear la key. Contacta con el owner.", ephemeral: true);
