@@ -67,28 +67,30 @@ namespace NiceTryBot.Services
             string title,
             string details)
         {
-            try
+            var display = actor is SocketGuildUser gu && !string.IsNullOrWhiteSpace(gu.DisplayName)
+                ? gu.DisplayName
+                : actor.Username;
+
+            var eb = new EmbedBuilder()
+                .WithTitle(title)
+                .WithDescription($"**{display}** ({actor.Username}, ID `{actor.Id}`)\n{details}")
+                .WithColor(new Color(0x89, 0x2B, 0xE2))
+                .WithFooter($"UTC {DateTime.UtcNow:yyyy-MM-dd HH:mm}")
+                .Build();
+
+            foreach (var ownerId in AllowedUserIds)
             {
-                var owner = await client.GetUserAsync(CloseApproverUserId);
-                if (owner == null) return;
-
-                var dm = await owner.CreateDMChannelAsync();
-                var display = actor is SocketGuildUser gu && !string.IsNullOrWhiteSpace(gu.DisplayName)
-                    ? gu.DisplayName
-                    : actor.Username;
-
-                var eb = new EmbedBuilder()
-                    .WithTitle(title)
-                    .WithDescription($"**{display}** ({actor.Username}, ID `{actor.Id}`)\n{details}")
-                    .WithColor(new Color(0x89, 0x2B, 0xE2))
-                    .WithFooter($"UTC {DateTime.UtcNow:yyyy-MM-dd HH:mm}")
-                    .Build();
-
-                await dm.SendMessageAsync(embed: eb);
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"owner DM notify failed: {ex.Message}");
+                try
+                {
+                    var owner = await client.GetUserAsync(ownerId);
+                    if (owner == null) continue;
+                    var dm = await owner.CreateDMChannelAsync();
+                    await dm.SendMessageAsync(embed: eb);
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"owner DM notify failed ({ownerId}): {ex.Message}");
+                }
             }
         }
     }
