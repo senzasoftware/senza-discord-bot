@@ -18,53 +18,36 @@ namespace NiceTryBot.Modules
             _keyService = keyService ?? throw new ArgumentNullException(nameof(keyService));
         }
 
-        [SlashCommand("reset", "Resetea el HWID de tu key (para cambiar de PC / spoofer)")]
+        [SlashCommand("reset", "Trial Support: resetea el HWID de cualquier key de customer")]
         public async Task ResetAsync(
-            [Summary("key", "Código de key (solo Owner/Admin; customers lo dejan vacío)")] string? keyCode = null)
+            [Summary("key", "Código de la key del customer a resetear")] string keyCode)
         {
             var user = Context.User;
-            Models.Key? key = null;
 
-            if (!string.IsNullOrWhiteSpace(keyCode))
+            /* This is a staff tool, not customer self-service. Owners already
+             * have /keyreset; Trial Support gets this one with the same power. */
+            if (!BotPermissions.IsTrialSupport(user) && !BotPermissions.IsFullStaff(user) &&
+                !BotPermissions.HasFullAccess(user))
             {
-                if (!BotPermissions.HasFullAccess(user) && !BotPermissions.IsFullStaff(user) &&
-                    !BotPermissions.IsTrialSupport(user))
-                {
-                    await RespondAsync("❌ Solo Staff / Trial Support pueden resetear la key de otro.", ephemeral: true);
-                    return;
-                }
-                key = _keyService.GetKeyInfo(keyCode);
-            }
-            else
-            {
-                var keys = _keyService.GetKeysByUser(user.Id)
-                    ?? _keyService.GetAllKeys().Where(k =>
-                        k.CreatedByDiscordId == user.Id || k.ClaimedByDiscordId == user.Id).ToList();
-                if (keys.Count == 0)
-                {
-                    /* Fallback: key assigned by Discord username. */
-                    var name = user.Username;
-                    keys = _keyService.GetAllKeys().Where(k =>
-                        !string.IsNullOrWhiteSpace(k.ClaimedByUsername) &&
-                        k.ClaimedByUsername.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList();
-                }
-                key = keys.FirstOrDefault(k => !k.Banned) ?? keys.FirstOrDefault();
+                await RespondAsync("❌ Este comando es solo para Trial Support / Staff.", ephemeral: true);
+                return;
             }
 
+            var key = _keyService.GetKeyInfo(keyCode);
             if (key == null)
             {
-                await RespondAsync("❌ No encontré tu key. Si es Owner/Admin, pasa el código: `/key reset key:SENZA-XXXX`.", ephemeral: true);
+                await RespondAsync("❌ Key no encontrada.", ephemeral: true);
                 return;
             }
             if (!_keyService.ResetHWID(key.Code))
             {
-                await RespondAsync("❌ No se pudo resetear la key. Contacta con el owner.", ephemeral: true);
+                await RespondAsync("❌ No se pudo resetear la key.", ephemeral: true);
                 return;
             }
 
             await RespondAsync(
-                $"✅ HWID reseteado para tu key **{key.Code}** ({key.Product} · {key.Duration}).\n" +
-                "Vuelve a abrir el loader y se vinculará a este PC.",
+                $"✅ HWID reseteado de la key **{key.Code}** ({key.Product} · {key.Duration}).\n" +
+                "El customer debe volver a abrir el loader.",
                 ephemeral: true);
 
             /* Always tell the owner who requested it, by DM. */
