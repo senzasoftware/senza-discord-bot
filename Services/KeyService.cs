@@ -36,7 +36,7 @@ namespace NiceTryBot.Services
             {
                 var digits = RandomNumberGenerator.GetInt32(0, 10000).ToString("D4");
                 var candidate = isTempSpoofer
-                    ? $"temp-senza-{digits}"
+                    ? $"Senza-Temp-{digits}"
                     : $"Senza-{normalizedDuration}-{digits}";
                 if (!_db.KeyExists(candidate))
                     return candidate;
