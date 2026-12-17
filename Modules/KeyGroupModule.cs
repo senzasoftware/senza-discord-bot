@@ -51,30 +51,11 @@ namespace NiceTryBot.Modules
                 ephemeral: true);
 
             /* Always tell the owner who requested it, by DM. */
-            try
-            {
-                var owner = await Context.Client.GetUserAsync(BotPermissions.CloseApproverUserId);
-                if (owner != null)
-                {
-                    var dm = await owner.CreateDMChannelAsync();
-                    var display = user is Discord.WebSocket.SocketGuildUser gu
-                        ? (gu.DisplayName ?? gu.Username)
-                        : user.Username;
-                    var eb = new EmbedBuilder()
-                        .WithTitle("🔑 Reseteo de key")
-                        .WithDescription(
-                            $"**{display}** ({user.Username}, ID `{user.Id}`) ha hecho `/key reset`.\n" +
-                            $"Key: `{key.Code}` · Producto: {key.Product} · Plan: {key.Duration}")
-                        .WithColor(new Color(0x89, 0x2B, 0xE2))
-                        .WithFooter($"UTC {DateTime.UtcNow:yyyy-MM-dd HH:mm}")
-                        .Build();
-                    await dm.SendMessageAsync(embed: eb);
-                }
-            }
-            catch (Exception ex)
-            {
-                Console.Error.WriteLine($"key reset DM failed: {ex.Message}");
-            }
+            await BotPermissions.NotifyOwnerActionAsync(
+                Context.Client,
+                user,
+                "🔑 Reseteo de key",
+                $"Ha hecho `/key reset`.\nKey: `{key.Code}` · Producto: {key.Product} · Plan: {key.Duration}");
         }
     }
 }

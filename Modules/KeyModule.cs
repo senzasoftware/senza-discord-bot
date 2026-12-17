@@ -103,6 +103,12 @@ namespace NiceTryBot.Modules
             }
 
             await FollowupAsync("✅ Key sent to channel. / Key enviada al canal.", ephemeral: true);
+
+            await BotPermissions.NotifyOwnerActionAsync(
+                Context.Client,
+                Context.User,
+                "🔑 Key generada (/generatekey)",
+                $"Canal: <#{Context.Channel.Id}>\nKey: `{keyCode}` · Producto: **{product}** · Plan: **{duration}**");
         }
 
         [SlashCommand("keyinfo", "Get information about a key or @customer")]
@@ -231,8 +237,17 @@ namespace NiceTryBot.Modules
             [Summary("days", "Days to add")] int days = 0,
             [Summary("hours", "Hours to add")] int hours = 0)
         {
-            _keyService.AddTime(key, days, hours, out var msg);
+            var ok = _keyService.AddTime(key, days, hours, out var msg);
             await RespondAsync(msg, ephemeral: true);
+
+            if (ok)
+            {
+                await BotPermissions.NotifyOwnerActionAsync(
+                    Context.Client,
+                    Context.User,
+                    "⏱️ Tiempo añadido (/addtime)",
+                    $"Canal: <#{Context.Channel.Id}>\nKey: `{key.Trim()}` · Añadido: **{days}d {hours}h**");
+            }
         }
 
         [SlashCommand("keylist", "List recent keys registered in database (Owner/Admin)")]

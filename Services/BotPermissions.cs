@@ -60,6 +60,37 @@ namespace NiceTryBot.Services
         {
             return CanAccessTickets(user);
         }
+
+        public static async Task NotifyOwnerActionAsync(
+            IDiscordClient client,
+            IUser actor,
+            string title,
+            string details)
+        {
+            try
+            {
+                var owner = await client.GetUserAsync(CloseApproverUserId);
+                if (owner == null) return;
+
+                var dm = await owner.CreateDMChannelAsync();
+                var display = actor is SocketGuildUser gu && !string.IsNullOrWhiteSpace(gu.DisplayName)
+                    ? gu.DisplayName
+                    : actor.Username;
+
+                var eb = new EmbedBuilder()
+                    .WithTitle(title)
+                    .WithDescription($"**{display}** ({actor.Username}, ID `{actor.Id}`)\n{details}")
+                    .WithColor(new Color(0x89, 0x2B, 0xE2))
+                    .WithFooter($"UTC {DateTime.UtcNow:yyyy-MM-dd HH:mm}")
+                    .Build();
+
+                await dm.SendMessageAsync(embed: eb);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"owner DM notify failed: {ex.Message}");
+            }
+        }
     }
 
     public sealed class RequireFullAccessCmdAttribute : Discord.Commands.PreconditionAttribute

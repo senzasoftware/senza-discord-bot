@@ -80,6 +80,12 @@ namespace NiceTryBot.Modules
             await FollowupAsync(
                 $"Listo. Borrados: `{deleted}`. Fallos: `{failed}`.",
                 ephemeral: true);
+
+            await BotPermissions.NotifyOwnerActionAsync(
+                Context.Client,
+                Context.User,
+                "🧹 Purge ejecutado (/purge)",
+                $"Canal: <#{channel.Id}> (`#{channel.Name}`)\nTipo: `{tipo}` · Borrados: `{deleted}` · Fallos: `{failed}`");
         }
     }
 }
