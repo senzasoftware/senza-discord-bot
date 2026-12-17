@@ -236,6 +236,53 @@ namespace NiceTryBot.Modules
                 ephemeral: true);
         }
 
+        [SlashCommand("changeticket", "Staff / Trial Support: cambia el nombre del canal del ticket actual")]
+        public async Task ChangeTicketAsync(
+            [Discord.Interactions.Summary("nombre", "Nuevo nombre para este ticket")] string nombre)
+        {
+            if (Context.Guild == null || Context.Channel is not SocketTextChannel textCh)
+            {
+                await RespondAsync("❌ Solo disponible en un canal de texto del servidor.", ephemeral: true);
+                return;
+            }
+
+            if (!BotPermissions.CanAccessTickets(Context.User) &&
+                !BotPermissions.CanUseLimitedStaffCommands(Context.User))
+            {
+                await RespondAsync("❌ Este comando es solo para Staff / Trial Support.", ephemeral: true);
+                return;
+            }
+
+            var ticket = _db.GetTicketByChannel(textCh.Id);
+            bool inTicketCategory = textCh.Category?.Name.EndsWith(" tickets", StringComparison.OrdinalIgnoreCase) == true;
+            if (ticket == null && !inTicketCategory && !IsTicketChannelName(textCh.Name))
+            {
+                await RespondAsync("❌ Este comando solo se puede usar dentro de un canal de ticket.", ephemeral: true);
+                return;
+            }
+
+            string cleanName = SanitizeTicketChannelName(nombre);
+            if (string.IsNullOrEmpty(cleanName))
+            {
+                await RespondAsync("❌ Nombre no válido. Usa letras, números o guiones.", ephemeral: true);
+                return;
+            }
+
+            await DeferAsync(ephemeral: true);
+
+            string oldName = textCh.Name;
+            try
+            {
+                await textCh.ModifyAsync(props => props.Name = cleanName);
+                await FollowupAsync($"✅ Ticket renombrado de `{oldName}` a **`{cleanName}`**.", ephemeral: true);
+                await textCh.SendMessageAsync($"✏️ Ticket renombrado de `{oldName}` a **`{cleanName}`** por <@{Context.User.Id}>.");
+            }
+            catch (Exception ex)
+            {
+                await FollowupAsync($"❌ No se pudo cambiar el nombre del ticket: `{ex.Message}`", ephemeral: true);
+            }
+        }
+
         [ComponentInteraction("ticket_my")]
         public async Task MyTicketsAsync()
         {
@@ -741,6 +788,31 @@ namespace NiceTryBot.Modules
                 if (sb.Length >= 16) break;
             }
             return sb.Length > 0 ? sb.ToString() : "user";
+        }
+
+        private static string SanitizeTicketChannelName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+            var sb = new StringBuilder();
+            bool prevDash = false;
+            foreach (char c in raw.Trim().ToLowerInvariant())
+            {
+                if (char.IsLetterOrDigit(c))
+                {
+                    sb.Append(c);
+                    prevDash = false;
+                }
+                else if (c == ' ' || c == '-' || c == '_')
+                {
+                    if (!prevDash && sb.Length > 0)
+                    {
+                        sb.Append('-');
+                        prevDash = true;
+                    }
+                }
+                if (sb.Length >= 64) break;
+            }
+            return sb.ToString().Trim('-');
         }
     }
 }
