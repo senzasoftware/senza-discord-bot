@@ -27,9 +27,10 @@ namespace NiceTryBot.Modules
 
             if (!string.IsNullOrWhiteSpace(keyCode))
             {
-                if (!BotPermissions.HasFullAccess(user))
+                if (!BotPermissions.HasFullAccess(user) && !BotPermissions.IsFullStaff(user) &&
+                    !BotPermissions.IsTrialSupport(user))
                 {
-                    await RespondAsync("❌ Solo Owner/Admin pueden resetear la key de otro.", ephemeral: true);
+                    await RespondAsync("❌ Solo Staff / Trial Support pueden resetear la key de otro.", ephemeral: true);
                     return;
                 }
                 key = _keyService.GetKeyInfo(keyCode);
