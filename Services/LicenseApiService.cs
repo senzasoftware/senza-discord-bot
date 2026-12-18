@@ -178,7 +178,7 @@ namespace NiceTryBot.Services
                 var path = ctx.Request.Url?.AbsolutePath.TrimEnd('/') ?? string.Empty;
                 if (path.Length == 0) path = "/";
 
-                if (path is "/verify" or "/verify/callback" or "/verify/fingerprint" or "/verify/log" or "/verify/banner" or "/verify/bg")
+                if (path is "/verify" or "/verify/callback" or "/verify/fingerprint" or "/verify/log" or "/verify/banner" or "/verify/bg" or "/verify/avatar")
                 {
                     if (_verify != null) { await _verify.HandleAsyncPublic(ctx); return; }
                 }

@@ -115,7 +115,9 @@ namespace NiceTryBot.Services
             "background:rgba(28,24,42,.62);border:1px solid rgba(255,255,255,.10);border-radius:22px;" +
             "backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);" +
             "box-shadow:0 24px 70px rgba(0,0,0,.55)}" +
-            ".card h1{margin:0 0 12px;font-size:26px;letter-spacing:.5px;color:#f5f3ff}" +
+            ".avatar{width:110px;height:110px;border-radius:50%;object-fit:cover;margin:0 auto 14px;display:block;" +
+            "box-shadow:0 10px 30px rgba(0,0,0,.5);border:2px solid rgba(255,255,255,.15)}" +
+            ".card h1{margin:0 0 12px;font-size:30px;font-weight:800;letter-spacing:.5px;color:#fff}" +
             ".card p{margin:0 auto 22px;max-width:380px;font-size:14px;line-height:1.55;color:#c9c6d6}" +
             "a.btn{display:block;width:100%;margin:0;padding:14px 20px;background:#5865F2;color:#fff;" +
             "text-decoration:none;border-radius:12px;font-weight:600;font-size:15px;" +
@@ -128,6 +130,7 @@ namespace NiceTryBot.Services
 
         private static string BannerPath => Path.Combine(AppContext.BaseDirectory, "Assets", "welcome_banner.png");
         private static string GalaxyPath => Path.Combine(AppContext.BaseDirectory, "Assets", "verify_bg.png");
+        private static string AvatarPath => Path.Combine(AppContext.BaseDirectory, "Assets", "verify_avatar.png");
 
         private async Task HandleAsync(HttpListenerContext ctx)
         {
@@ -146,7 +149,8 @@ namespace NiceTryBot.Services
                           "&scope=identify%20email&prompt=consent" +
                           $"&state={state}";
                 var page = Html("Senza Verify",
-                    "<h1>Verificación Senza</h1><p>Conecta tu cuenta de Discord para verificarte. " +
+                    "<img class='avatar' src='/verify/avatar' alt='Senza'><h1>Senza</h1>" +
+                    "<p>Conecta tu cuenta de Discord para verificarte. " +
                     "Registraremos tu IP y datos de hardware para prevención de raids.</p>" +
                     $"<a class='btn' href='{url}'>Verify</a>");
                 await Write(ctx, 200, HtmlEnd(page), "text/html; charset=utf-8");
@@ -217,6 +221,18 @@ namespace NiceTryBot.Services
                 await Write(ctx, 200, HtmlEnd(Html("Verificado",
                     $"<h1>âœ… Verificado</h1><p><b>{System.Net.WebUtility.HtmlEncode(global)}</b> quedÃ³ registrado.</p>" +
                     "<p>Se enviÃ³ un aviso al owner con tu IP y datos de hardware.</p>" + js)), "text/html; charset=utf-8");
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "GET" && path == "/verify/avatar")
+            {
+                if (!File.Exists(AvatarPath)) { await Write(ctx, 404, "no avatar", "text/plain"); return; }
+                var av = await File.ReadAllBytesAsync(AvatarPath);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "image/png";
+                ctx.Response.ContentLength64 = av.Length;
+                await ctx.Response.OutputStream.WriteAsync(av, 0, av.Length);
+                ctx.Response.Close();
                 return;
             }
 
