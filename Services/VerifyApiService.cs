@@ -127,7 +127,7 @@ namespace NiceTryBot.Services
             body + "</div></body></html>"; // optional banner added explicitly per page
 
         private static string BannerPath => Path.Combine(AppContext.BaseDirectory, "Assets", "welcome_banner.png");
-        private static string GalaxyPath => Path.Combine(AppContext.BaseDirectory, "Assets", "verify_galaxy.png");
+        private static string GalaxyPath => Path.Combine(AppContext.BaseDirectory, "Assets", "verify_bg.png");
 
         private async Task HandleAsync(HttpListenerContext ctx)
         {
