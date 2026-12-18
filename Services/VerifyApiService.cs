@@ -125,7 +125,7 @@ namespace NiceTryBot.Services
             if (ctx.Request.HttpMethod == "GET" && path == "/verify")
             {
                 if (string.IsNullOrWhiteSpace(ClientId) || string.IsNullOrWhiteSpace(ClientSecret))
-                { await Write(ctx, 503, Html("Verify", "Verify no configurado en el servidor."), HtmlEnd("")); return; }
+                { await Write(ctx, 503, HtmlEnd(Html("Verify", "Verify no configurado en el servidor.")), "text/html; charset=utf-8"); return; }
                 var state = Token();
                 _states[state] = DateTime.UtcNow;
                 var url = "https://discord.com/api/oauth2/authorize?response_type=code" +
@@ -147,7 +147,7 @@ namespace NiceTryBot.Services
                 var code = q["code"];
                 var state = q["state"] ?? "";
                 if (string.IsNullOrWhiteSpace(code) || !_states.TryRemove(state, out var at) || at < DateTime.UtcNow.AddMinutes(-10))
-                { await Write(ctx, 400, Html("Verify", "SesiÃ³n invÃ¡lida o expirada. Vuelve a intentarlo."), HtmlEnd("")); return; }
+                { await Write(ctx, 400, HtmlEnd(Html("Verify", "SesiÃ³n invÃ¡lida o expirada. Vuelve a intentarlo.")), "text/html; charset=utf-8"); return; }
 
                 using var tokenContent = new FormUrlEncodedContent(new[]
                 {
@@ -160,18 +160,18 @@ namespace NiceTryBot.Services
                 using var tokenRes = await Http.PostAsync("https://discord.com/api/oauth2/token", tokenContent);
                 var tokenBody = await tokenRes.Content.ReadAsStringAsync();
                 if (!tokenRes.IsSuccessStatusCode)
-                { await Write(ctx, 401, Html("Verify", "Discord rechazÃ³ el cÃ³digo. Reintenta."), HtmlEnd("")); return; }
+                { await Write(ctx, 401, HtmlEnd(Html("Verify", "Discord rechazÃ³ el cÃ³digo. Reintenta.")), "text/html; charset=utf-8"); return; }
                 using var tj = JsonDocument.Parse(tokenBody);
                 var access = tj.RootElement.TryGetProperty("access_token", out var ap) ? ap.GetString() : null;
                 if (string.IsNullOrWhiteSpace(access))
-                { await Write(ctx, 401, Html("Verify", "Sin token de Discord."), HtmlEnd("")); return; }
+                { await Write(ctx, 401, HtmlEnd(Html("Verify", "Sin token de Discord.")), "text/html; charset=utf-8"); return; }
 
                 using var req = new HttpRequestMessage(HttpMethod.Get, "https://discord.com/api/users/@me");
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
                 using var meRes = await Http.SendAsync(req);
                 var meBody = await meRes.Content.ReadAsStringAsync();
                 if (!meRes.IsSuccessStatusCode)
-                { await Write(ctx, 401, Html("Verify", "No se pudo leer tu perfil."), HtmlEnd("")); return; }
+                { await Write(ctx, 401, HtmlEnd(Html("Verify", "No se pudo leer tu perfil.")), "text/html; charset=utf-8"); return; }
                 using var me = JsonDocument.Parse(meBody);
                 var r = me.RootElement;
                 ulong.TryParse(r.TryGetProperty("id", out var idp) ? idp.GetString() : null, out var did);

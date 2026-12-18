@@ -54,25 +54,28 @@ namespace NiceTryBot.Modules
         // =====================================================
         public static async Task HandleButton(SocketMessageComponent component)
         {
-            if (component.Data.CustomId == "why_verify")
-            {
-                var embed = new EmbedBuilder()
-                    .WithTitle("Why Verify?")
-                    .WithDescription(
-                        "Due to repeated Discord limitations, Senza uses this system to safeguard and reconnect with our community.\n\n" +
-                        "By verifying, you authorize us to re-add you to Senza if our server is ever removed.\n" +
-                        "You will never be added to any other server.\n\n" +
-                        "If verification fails, please contact an admin for manual assistance.\n\n" +
-                        "We do not log any data or have access to your Discord."
-                    )
-                    .WithColor(new Color(0x89, 0x2B, 0xE2))
-                    .WithFooter("Senza Support",
-                        "https://media.discordapp.net/attachments/1460339796609204224/1473086210443317288/IMG_3298.png")
-                    .WithImageUrl("https://media.discordapp.net/attachments/1460339796609204224/1477087317335474207/welcomezenosolution.jpeg?ex=69a37c43&is=69a22ac3&hm=2c3dd8d8f78936f1105ad345c71b175aee22c94fe6ee617e5facfe077c3fb277&=&format=webp&width=1296&height=864")
-                    .Build();
+            if (component.Data.CustomId != "why_verify") return;
 
-                await component.RespondAsync(embed: embed, ephemeral: true);
-            }
+            /* Defer immediately: building the response can outlive Discord's
+             * 3-second interaction window and produce
+             * "ComponentCommandInfo not found". */
+            await component.DeferAsync(ephemeral: true);
+
+            var embed = new EmbedBuilder()
+                .WithTitle("Why Verify?")
+                .WithDescription(
+                    "Verificarse es obligatorio para entrar en la comunidad.\n\n" +
+                    "Al hacerlo, enlazas tu cuenta de Discord mediante OAuth2 y registramos: " +
+                    "**ID de Discord, nombre, email, IP, User-Agent y datos básicos del navegador** " +
+                    "(núcleos, RAM, resolución, zona horaria y GPU).\n\n" +
+                    "Esto sirve para impedir raids: si alguien causa problemas, podemos banearle por IP " +
+                    "aunque nunca abra el loader.\n\n" +
+                    "No pedimos contraseñas ni accedemos a tus mensajes de Discord.")
+                .WithColor(new Color(0x89, 0x2B, 0xE2))
+                .WithFooter("Senza Support")
+                .Build();
+
+            await component.FollowupAsync(embed: embed, ephemeral: true);
         }
     }
 }
