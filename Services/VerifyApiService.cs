@@ -106,16 +106,28 @@ namespace NiceTryBot.Services
 
         private static string Html(string title, string body) =>
             $"<!doctype html><html lang='es'><head><meta charset='utf-8'><title>{title}</title>" +
-            "<style>*{box-sizing:border-box}body{background:#0b0b12;color:#e5e7eb;font-family:system-ui;" +
-            "display:grid;place-items:center;min-height:100vh;margin:0}.card{background:#12121d;border:1px solid #2b2640;" +
-            "border-radius:18px;padding:32px;max-width:520px;text-align:center}a{display:inline-block;margin-top:18px;" +
-            "padding:13px 22px;background:#5865F2;color:#fff;text-decoration:none;border-radius:10px;font-weight:600}</style>" +
+            "<style>*{box-sizing:border-box}html,body{margin:0;min-height:100%}" +
+            "body{background:#08060f url('/verify/bg') center/cover no-repeat fixed;color:#e5e7eb;" +
+            "font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:grid;place-items:center;" +
+            "min-height:100vh;padding:24px}" +
+            "body::before{content:'';position:fixed;inset:0;background:rgba(8,6,15,.45);z-index:0}" +
+            ".card{position:relative;z-index:1;width:min(520px,94vw);padding:34px 30px;text-align:center;" +
+            "background:rgba(28,24,42,.62);border:1px solid rgba(255,255,255,.10);border-radius:22px;" +
+            "backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);" +
+            "box-shadow:0 24px 70px rgba(0,0,0,.55)}" +
+            ".card h1{margin:0 0 12px;font-size:26px;letter-spacing:.5px;color:#f5f3ff}" +
+            ".card p{margin:0 auto 22px;max-width:380px;font-size:14px;line-height:1.55;color:#c9c6d6}" +
+            "a.btn{display:block;width:100%;margin:0;padding:14px 20px;background:#5865F2;color:#fff;" +
+            "text-decoration:none;border-radius:12px;font-weight:600;font-size:15px;" +
+            "box-shadow:0 8px 24px rgba(88,101,242,.35)}" +
+            "a.btn:hover{background:#4752c4}" +
+            ".card img{width:100%;border-radius:12px;margin-top:22px;display:block}</style>" +
             "</head><body><div class='card'>" + body;
         private static string HtmlEnd(string body) =>
-            body + "<img src='/verify/banner' style='width:100%;border-radius:12px;margin-top:18px'>"
-            + "</div></body></html>";
+            body + "</div></body></html>"; // optional banner added explicitly per page
 
         private static string BannerPath => Path.Combine(AppContext.BaseDirectory, "Assets", "welcome_banner.png");
+        private static string GalaxyPath => Path.Combine(AppContext.BaseDirectory, "Assets", "verify_galaxy.png");
 
         private async Task HandleAsync(HttpListenerContext ctx)
         {
@@ -136,7 +148,7 @@ namespace NiceTryBot.Services
                 var page = Html("Senza Verify",
                     "<h1>Verificación Senza</h1><p>Conecta tu cuenta de Discord para verificarte. " +
                     "Registraremos tu IP y datos de hardware para prevención de raids.</p>" +
-                    $"<a href='{url}'>Verificar con Discord</a>");
+                    $"<a class='btn' href='{url}'>Verify</a>");
                 await Write(ctx, 200, HtmlEnd(page), "text/html; charset=utf-8");
                 return;
             }
@@ -205,6 +217,18 @@ namespace NiceTryBot.Services
                 await Write(ctx, 200, HtmlEnd(Html("Verificado",
                     $"<h1>âœ… Verificado</h1><p><b>{System.Net.WebUtility.HtmlEncode(global)}</b> quedÃ³ registrado.</p>" +
                     "<p>Se enviÃ³ un aviso al owner con tu IP y datos de hardware.</p>" + js)), "text/html; charset=utf-8");
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "GET" && path == "/verify/bg")
+            {
+                if (!File.Exists(GalaxyPath)) { await Write(ctx, 404, "no bg", "text/plain"); return; }
+                var bg = await File.ReadAllBytesAsync(GalaxyPath);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "image/png";
+                ctx.Response.ContentLength64 = bg.Length;
+                await ctx.Response.OutputStream.WriteAsync(bg, 0, bg.Length);
+                ctx.Response.Close();
                 return;
             }
 
