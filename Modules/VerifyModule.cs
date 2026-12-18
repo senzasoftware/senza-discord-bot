@@ -32,10 +32,8 @@ namespace NiceTryBot.Modules
                     "as stated in [Terms of Service](https://discord.com/channels/1472645123786543248/1473090434715877466)."
                 )
                 .WithColor(new Color(0x89, 0x2B, 0xE2))
-                .WithFooter("Senza Support",
-                    "https://media.discordapp.net/attachments/1460339796609204224/1473086210443317288/IMG_3298.png")
-                .WithImageUrl("https://media.discordapp.net/attachments/1460339796609204224/1477087317335474207/welcomezenosolution.jpeg?ex=69a37c43&is=69a22ac3&hm=2c3dd8d8f78936f1105ad345c71b175aee22c94fe6ee617e5facfe077c3fb277&=&format=webp&width=1296&height=864")
-                .WithThumbnailUrl("https://media.discordapp.net/attachments/1460339796609204224/1473827540715180186/IMG_3298-removebg-preview_1.png")
+                .WithFooter("Senza Support")
+                .WithImageUrl(Services.VerifyApiService.VerifyUrl.Replace("/verify", "/verify/banner"))
                 .Build();
 
             var buttons = new ComponentBuilder()
