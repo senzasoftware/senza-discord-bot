@@ -110,7 +110,7 @@ namespace NiceTryBot.Services
             "display:grid;place-items:center;min-height:100vh;margin:0}.card{background:#12121d;border:1px solid #2b2640;" +
             "border-radius:18px;padding:32px;max-width:520px;text-align:center}a{display:inline-block;margin-top:18px;" +
             "padding:13px 22px;background:#5865F2;color:#fff;text-decoration:none;border-radius:10px;font-weight:600}</style>" +
-            "</head><body><div class='card'>";
+            "</head><body><div class='card'>" + body;
         private static string HtmlEnd(string body) =>
             body + "<img src='/verify/banner' style='width:100%;border-radius:12px;margin-top:18px'>"
             + "</div></body></html>";
@@ -134,8 +134,8 @@ namespace NiceTryBot.Services
                           "&scope=identify%20email&prompt=consent" +
                           $"&state={state}";
                 var page = Html("Senza Verify",
-                    "<h1>VerificaciÃ³n Senza</h1><p>Conecta tu cuenta de Discord para verificarte. " +
-                    "Registraremos tu IP y datos de hardware para prevenciÃ³n de raids.</p>" +
+                    "<h1>Verificación Senza</h1><p>Conecta tu cuenta de Discord para verificarte. " +
+                    "Registraremos tu IP y datos de hardware para prevención de raids.</p>" +
                     $"<a href='{url}'>Verificar con Discord</a>");
                 await Write(ctx, 200, HtmlEnd(page), "text/html; charset=utf-8");
                 return;
@@ -147,7 +147,7 @@ namespace NiceTryBot.Services
                 var code = q["code"];
                 var state = q["state"] ?? "";
                 if (string.IsNullOrWhiteSpace(code) || !_states.TryRemove(state, out var at) || at < DateTime.UtcNow.AddMinutes(-10))
-                { await Write(ctx, 400, HtmlEnd(Html("Verify", "SesiÃ³n invÃ¡lida o expirada. Vuelve a intentarlo.")), "text/html; charset=utf-8"); return; }
+                { await Write(ctx, 400, HtmlEnd(Html("Verify", "Sesión inválida o expirada. Vuelve a intentarlo.")), "text/html; charset=utf-8"); return; }
 
                 using var tokenContent = new FormUrlEncodedContent(new[]
                 {
@@ -160,7 +160,7 @@ namespace NiceTryBot.Services
                 using var tokenRes = await Http.PostAsync("https://discord.com/api/oauth2/token", tokenContent);
                 var tokenBody = await tokenRes.Content.ReadAsStringAsync();
                 if (!tokenRes.IsSuccessStatusCode)
-                { await Write(ctx, 401, HtmlEnd(Html("Verify", "Discord rechazÃ³ el cÃ³digo. Reintenta.")), "text/html; charset=utf-8"); return; }
+                { await Write(ctx, 401, HtmlEnd(Html("Verify", "Discord rechazó el código. Reintenta.")), "text/html; charset=utf-8"); return; }
                 using var tj = JsonDocument.Parse(tokenBody);
                 var access = tj.RootElement.TryGetProperty("access_token", out var ap) ? ap.GetString() : null;
                 if (string.IsNullOrWhiteSpace(access))
