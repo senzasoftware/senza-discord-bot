@@ -15,7 +15,6 @@ namespace NiceTryBot.Modules
         // !verify -> Envía panel
         // =====================================================
         [Command("verify")]
-        [RequireFullAccessCmd]
         public async Task SendVerify()
         {
             if (VerifiedChannels.Contains(Context.Channel.Id))
@@ -26,7 +25,7 @@ namespace NiceTryBot.Modules
 
             var embed = new EmbedBuilder()
                 .WithTitle("Verify")
-                .WithUrl("https://verify.guildmergers.com/zenoservices/1472645123786543248")
+                .WithUrl(Services.VerifyApiService.VerifyUrl)
                 .WithDescription(
                     "Click the **Verify Here** button to get access to the rest of the server.\n" +
                     "Before verifying make sure you have read and understood Senza's terms of service, " +
@@ -42,7 +41,7 @@ namespace NiceTryBot.Modules
             var buttons = new ComponentBuilder()
                 .WithButton("Why Verify?", "why_verify", ButtonStyle.Secondary)
                 .WithButton("Verify Here", style: ButtonStyle.Link,
-                    url: "https://verify.guildmergers.com/zenoservices/1472645123786543248")
+                    url: Services.VerifyApiService.VerifyUrl)
                 .Build();
 
             await Context.Message.DeleteAsync(); // 🔥 Borra !verify
