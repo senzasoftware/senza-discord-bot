@@ -79,7 +79,6 @@ namespace NiceTryBot
                 ? railwayPort
                 : 5055;
             _services.GetRequiredService<LicenseApiService>().Start(port);
-            _services.GetRequiredService<VerifyApiService>().Start(port);
 
             _client.Log += LogAsync;
             _client.Disconnected += ex => LogAsync(new LogMessage(LogSeverity.Error, "Gateway", "Disconnected event", ex));

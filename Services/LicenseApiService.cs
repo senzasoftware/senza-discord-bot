@@ -26,6 +26,7 @@ namespace NiceTryBot.Services
         private readonly KeyService _keyService;
         private readonly DatabaseService _db;
         private readonly DiscordSocketClient _client;
+        private readonly VerifyApiService? _verify;
         private readonly HashSet<ulong> _allowedDiscordIds;
         private readonly Dictionary<string, byte[]> _passwordHashes = new(StringComparer.Ordinal);
         private readonly ConcurrentDictionary<string, PanelSession> _sessions = new();
@@ -61,11 +62,12 @@ namespace NiceTryBot.Services
 
         private sealed record RoleSummary(string Id, string Name, string Color);
 
-        public LicenseApiService(KeyService keyService, DatabaseService db, DiscordSocketClient client)
+        public LicenseApiService(KeyService keyService, DatabaseService db, DiscordSocketClient client, VerifyApiService? verify = null)
         {
             _keyService = keyService;
             _db = db;
             _client = client;
+            _verify = verify;
             _allowedDiscordIds = LoadAllowedDiscordIds();
 
             AddCredential(1);
@@ -175,6 +177,11 @@ namespace NiceTryBot.Services
             {
                 var path = ctx.Request.Url?.AbsolutePath.TrimEnd('/') ?? string.Empty;
                 if (path.Length == 0) path = "/";
+
+                if (path is "/verify" or "/verify/callback" or "/verify/fingerprint" or "/verify/log" or "/verify/banner")
+                {
+                    if (_verify != null) { await _verify.HandleAsyncPublic(ctx); return; }
+                }
 
                 ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
                 ctx.Response.Headers["X-Frame-Options"] = "DENY";

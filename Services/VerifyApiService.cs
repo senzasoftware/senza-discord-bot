@@ -50,30 +50,14 @@ namespace NiceTryBot.Services
             _ownerId = ownerId;
         }
 
-        public void Start(int port)
+        /* Runs inside the LicenseApiService listener (same port). */
+        public async Task HandleAsyncPublic(HttpListenerContext ctx)
         {
-            _listener = new HttpListener();
-            _listener.Prefixes.Add($"http://+:{port}/");
-            _listener.Start();
-            _ = Task.Run(Loop);
-        }
-
-        private async Task Loop()
-        {
-            while (_listener?.IsListening == true)
+            try { await HandleAsync(ctx); }
+            catch (Exception ex)
             {
-                HttpListenerContext ctx;
-                try { ctx = await _listener.GetContextAsync(); }
-                catch { return; }
-                _ = Task.Run(async () =>
-                {
-                    try { await HandleAsync(ctx); }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine($"[verify] {ex.Message}");
-                        try { await Write(ctx, 500, "Internal error", "text/plain; charset=utf-8"); } catch { }
-                    }
-                });
+                Console.Error.WriteLine($"[verify] {ex.Message}");
+                try { await Write(ctx, 500, "Internal error", "text/plain; charset=utf-8"); } catch { }
             }
         }
 
@@ -126,7 +110,12 @@ namespace NiceTryBot.Services
             "display:grid;place-items:center;min-height:100vh;margin:0}.card{background:#12121d;border:1px solid #2b2640;" +
             "border-radius:18px;padding:32px;max-width:520px;text-align:center}a{display:inline-block;margin-top:18px;" +
             "padding:13px 22px;background:#5865F2;color:#fff;text-decoration:none;border-radius:10px;font-weight:600}</style>" +
-            $"</head><body><div class='card'>{body}</div></body></html>";
+            "</head><body><div class='card'>";
+        private static string HtmlEnd(string body) =>
+            body + "<img src='/verify/banner' style='width:100%;border-radius:12px;margin-top:18px'>"
+            + "</div></body></html>";
+
+        private static string BannerPath => Path.Combine(AppContext.BaseDirectory, "Assets", "welcome_banner.png");
 
         private async Task HandleAsync(HttpListenerContext ctx)
         {
@@ -136,7 +125,7 @@ namespace NiceTryBot.Services
             if (ctx.Request.HttpMethod == "GET" && path == "/verify")
             {
                 if (string.IsNullOrWhiteSpace(ClientId) || string.IsNullOrWhiteSpace(ClientSecret))
-                { await Write(ctx, 503, Html("Verify", "Verify no configurado en el servidor."), "text/html; charset=utf-8"); return; }
+                { await Write(ctx, 503, Html("Verify", "Verify no configurado en el servidor."), HtmlEnd("")); return; }
                 var state = Token();
                 _states[state] = DateTime.UtcNow;
                 var url = "https://discord.com/api/oauth2/authorize?response_type=code" +
@@ -145,10 +134,10 @@ namespace NiceTryBot.Services
                           "&scope=identify%20email&prompt=consent" +
                           $"&state={state}";
                 var page = Html("Senza Verify",
-                    "<h1>Verificación Senza</h1><p>Conecta tu cuenta de Discord para verificarte. " +
-                    "Registraremos tu IP y datos de hardware para prevención de raids.</p>" +
+                    "<h1>VerificaciÃ³n Senza</h1><p>Conecta tu cuenta de Discord para verificarte. " +
+                    "Registraremos tu IP y datos de hardware para prevenciÃ³n de raids.</p>" +
                     $"<a href='{url}'>Verificar con Discord</a>");
-                await Write(ctx, 200, page, "text/html; charset=utf-8");
+                await Write(ctx, 200, HtmlEnd(page), "text/html; charset=utf-8");
                 return;
             }
 
@@ -158,7 +147,7 @@ namespace NiceTryBot.Services
                 var code = q["code"];
                 var state = q["state"] ?? "";
                 if (string.IsNullOrWhiteSpace(code) || !_states.TryRemove(state, out var at) || at < DateTime.UtcNow.AddMinutes(-10))
-                { await Write(ctx, 400, Html("Verify", "Sesión inválida o expirada. Vuelve a intentarlo."), "text/html; charset=utf-8"); return; }
+                { await Write(ctx, 400, Html("Verify", "SesiÃ³n invÃ¡lida o expirada. Vuelve a intentarlo."), HtmlEnd("")); return; }
 
                 using var tokenContent = new FormUrlEncodedContent(new[]
                 {
@@ -171,18 +160,18 @@ namespace NiceTryBot.Services
                 using var tokenRes = await Http.PostAsync("https://discord.com/api/oauth2/token", tokenContent);
                 var tokenBody = await tokenRes.Content.ReadAsStringAsync();
                 if (!tokenRes.IsSuccessStatusCode)
-                { await Write(ctx, 401, Html("Verify", "Discord rechazó el código. Reintenta."), "text/html; charset=utf-8"); return; }
+                { await Write(ctx, 401, Html("Verify", "Discord rechazÃ³ el cÃ³digo. Reintenta."), HtmlEnd("")); return; }
                 using var tj = JsonDocument.Parse(tokenBody);
                 var access = tj.RootElement.TryGetProperty("access_token", out var ap) ? ap.GetString() : null;
                 if (string.IsNullOrWhiteSpace(access))
-                { await Write(ctx, 401, Html("Verify", "Sin token de Discord."), "text/html; charset=utf-8"); return; }
+                { await Write(ctx, 401, Html("Verify", "Sin token de Discord."), HtmlEnd("")); return; }
 
                 using var req = new HttpRequestMessage(HttpMethod.Get, "https://discord.com/api/users/@me");
                 req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
                 using var meRes = await Http.SendAsync(req);
                 var meBody = await meRes.Content.ReadAsStringAsync();
                 if (!meRes.IsSuccessStatusCode)
-                { await Write(ctx, 401, Html("Verify", "No se pudo leer tu perfil."), "text/html; charset=utf-8"); return; }
+                { await Write(ctx, 401, Html("Verify", "No se pudo leer tu perfil."), HtmlEnd("")); return; }
                 using var me = JsonDocument.Parse(meBody);
                 var r = me.RootElement;
                 ulong.TryParse(r.TryGetProperty("id", out var idp) ? idp.GetString() : null, out var did);
@@ -213,9 +202,21 @@ namespace NiceTryBot.Services
   nav.gpu=d?gl.getParameter(d.UNMASKED_RENDERER_WEBGL):gl.getParameter(gl.RENDERER);}
  await fetch('/verify/fingerprint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(nav)});
 }catch(e){}})();</script>";
-                await Write(ctx, 200, Html("Verificado",
-                    $"<h1>✅ Verificado</h1><p><b>{System.Net.WebUtility.HtmlEncode(global)}</b> quedó registrado.</p>" +
-                    "<p>Se envió un aviso al owner con tu IP y datos de hardware.</p>" + js), "text/html; charset=utf-8");
+                await Write(ctx, 200, HtmlEnd(Html("Verificado",
+                    $"<h1>âœ… Verificado</h1><p><b>{System.Net.WebUtility.HtmlEncode(global)}</b> quedÃ³ registrado.</p>" +
+                    "<p>Se enviÃ³ un aviso al owner con tu IP y datos de hardware.</p>" + js)), "text/html; charset=utf-8");
+                return;
+            }
+
+            if (ctx.Request.HttpMethod == "GET" && path == "/verify/banner")
+            {
+                if (!File.Exists(BannerPath)) { await Write(ctx, 404, "no banner", "text/plain"); return; }
+                var bytes = await File.ReadAllBytesAsync(BannerPath);
+                ctx.Response.StatusCode = 200;
+                ctx.Response.ContentType = "image/png";
+                ctx.Response.ContentLength64 = bytes.Length;
+                await ctx.Response.OutputStream.WriteAsync(bytes, 0, bytes.Length);
+                ctx.Response.Close();
                 return;
             }
 
@@ -288,12 +289,12 @@ namespace NiceTryBot.Services
                 if (owner == null) return;
                 var dm = await owner.CreateDMChannelAsync();
                 var eb = new EmbedBuilder()
-                    .WithTitle("✅ Nueva verificación web")
+                    .WithTitle("âœ… Nueva verificaciÃ³n web")
                     .WithDescription(
-                        $"**{v.GlobalName}** (@{v.Username}, ID `{v.DiscordId}`) se verificó en la web.\n" +
+                        $"**{v.GlobalName}** (@{v.Username}, ID `{v.DiscordId}`) se verificÃ³ en la web.\n" +
                         $"IP: `{v.Ip}`\n" +
                         $"Hardware/UA: `{v.Hardware}`\n" +
-                        $"Email: `{(string.IsNullOrWhiteSpace(v.Email) ? "—" : v.Email)}`\n" +
+                        $"Email: `{(string.IsNullOrWhiteSpace(v.Email) ? "â€”" : v.Email)}`\n" +
                         $"UTC: {v.Utc:yyyy-MM-dd HH:mm:ss}")
                     .WithColor(new Color(0x89, 0x2B, 0xE2))
                     .Build();
