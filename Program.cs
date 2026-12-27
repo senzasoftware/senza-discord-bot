@@ -173,7 +173,7 @@ namespace NiceTryBot
             try
             {
                 var db = _services.GetRequiredService<DatabaseService>();
-                await Modules.TicketInteractionModule.SyncTrialSupportOverwritesAsync(_client, db);
+                await Modules.TicketInteractionModule.SyncStaffOverwritesAsync(_client, db);
             }
             catch (Exception ex)
             {

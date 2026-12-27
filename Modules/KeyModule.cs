@@ -230,6 +230,13 @@ namespace NiceTryBot.Modules
                 : "Key not found.", ephemeral: true);
         }
 
+        [SlashCommand("reset", "Resetea el HWID de una key (Staff / Trial Support)")]
+        public async Task ResetKeyAsync(
+            [Summary("key", "Código de la key a resetear")] string key)
+        {
+            await KeyGroupModule.ResetKeyAsync(Context, _keyService, key);
+        }
+
         [SlashCommand("addtime", "Add days/hours to a key")]
         [RequireLimitedStaffSlash]
         public async Task AddTimeAsync(

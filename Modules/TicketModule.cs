@@ -68,48 +68,128 @@ namespace NiceTryBot.Modules
             _db = db;
         }
 
-        /* Tickets created before the Trial Support role existed kept the old
-         * permission overwrites. Re-apply the role on every open ticket at boot
-         * so existing threads become visible to trial support too. */
-        internal static async Task SyncTrialSupportOverwritesAsync(DiscordSocketClient client, DatabaseService db)
+        private static readonly ulong[] StaffRoleIds =
         {
-            int applied = 0;
-            var staffPerms = new OverwritePermissions(
-                viewChannel: PermValue.Allow,
-                sendMessages: PermValue.Allow,
-                attachFiles: PermValue.Allow,
-                readMessageHistory: PermValue.Allow,
-                manageMessages: PermValue.Allow);
+            BotPermissions.OwnerRoleId,
+            BotPermissions.AdminRoleId,
+            BotPermissions.SupportRoleId,
+            BotPermissions.TrialSupportRoleId,
+            BotPermissions.LimitedStaffRoleId
+        };
 
-            foreach (var t in db.GetAllTickets().Where(x => x.IsOpen))
+        private static OverwritePermissions StaffChannelPermissions() => new(
+            viewChannel: PermValue.Allow,
+            sendMessages: PermValue.Allow,
+            attachFiles: PermValue.Allow,
+            readMessageHistory: PermValue.Allow,
+            manageMessages: PermValue.Allow);
+
+        private static OverwritePermissions StaffCategoryPermissions() => new(
+            viewChannel: PermValue.Allow);
+
+        private static void AddStaffRoleOverwrites(
+            ICollection<Overwrite> overwrites,
+            SocketGuild guild,
+            OverwritePermissions permissions)
+        {
+            foreach (var roleId in StaffRoleIds)
             {
+                if (guild.GetRole(roleId) == null) continue;
+                overwrites.Add(new Overwrite(roleId, PermissionTarget.Role, permissions));
+            }
+        }
+
+        private static async Task<bool> ApplyStaffOverwritesAsync(
+            IGuildChannel channel,
+            SocketGuild guild,
+            OverwritePermissions permissions)
+        {
+            bool touched = false;
+            foreach (var roleId in StaffRoleIds)
+            {
+                var role = guild.GetRole(roleId);
+                if (role == null) continue;
                 try
                 {
-                    var guild = client.GetGuild(t.GuildId);
-                    var channel = guild?.GetTextChannel(t.ChannelId);
-                    if (guild == null || channel == null) continue;
-
-                    bool touched = false;
-                    var trialRole = guild.GetRole(BotPermissions.TrialSupportRoleId);
-                    if (trialRole != null)
-                    {
-                        await channel.AddPermissionOverwriteAsync(trialRole, staffPerms);
-                        touched = true;
-                    }
-                    var staffRole = guild.GetRole(BotPermissions.LimitedStaffRoleId);
-                    if (staffRole != null)
-                    {
-                        await channel.AddPermissionOverwriteAsync(staffRole, staffPerms);
-                        touched = true;
-                    }
-                    if (touched) applied++;
+                    await channel.AddPermissionOverwriteAsync(role, permissions);
+                    touched = true;
                 }
                 catch (Exception ex)
                 {
-                    Console.Error.WriteLine($"ticket role overwrite {t.ChannelId}: {ex.Message}");
+                    Console.Error.WriteLine($"staff overwrite role {roleId} on channel {channel.Id}: {ex.Message}");
                 }
             }
-            Console.WriteLine($"Staff/Trial Support overwrites applied to {applied} open tickets.");
+            return touched;
+        }
+
+        /* Existing ticket channels may predate one or more staff roles, or the
+         * database row may be missing after a restore. Scan every ticket channel
+         * and ticket category on boot and make sure all staff roles can see and
+         * work in them. */
+        internal static async Task SyncStaffOverwritesAsync(DiscordSocketClient client, DatabaseService db)
+        {
+            int channelsUpdated = 0;
+            int categoriesUpdated = 0;
+            var channelPerms = StaffChannelPermissions();
+            var categoryPerms = StaffCategoryPermissions();
+            var openIdsByGuild = db.GetAllTickets()
+                .Where(t => t.IsOpen)
+                .GroupBy(t => t.GuildId)
+                .ToDictionary(g => g.Key, g => g.Select(t => t.ChannelId).ToList());
+
+            foreach (var guild in client.Guilds)
+            {
+                var ticketCategories = guild.CategoryChannels
+                    .Where(c => IsTicketCategoryName(c.Name))
+                    .ToList();
+                var ticketCategoryIds = ticketCategories.Select(c => c.Id).ToHashSet();
+
+                foreach (var category in ticketCategories)
+                {
+                    try
+                    {
+                        if (await ApplyStaffOverwritesAsync(category, guild, categoryPerms))
+                            categoriesUpdated++;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"ticket category overwrite {category.Id}: {ex.Message}");
+                    }
+                }
+
+                var targets = new HashSet<ulong>();
+                foreach (var ch in guild.Channels)
+                {
+                    if (ch is ICategoryChannel) continue;
+                    bool inTicketCategory = ch is INestedChannel nested &&
+                        nested.CategoryId.HasValue &&
+                        ticketCategoryIds.Contains(nested.CategoryId.Value);
+                    if (inTicketCategory || IsTicketChannelName(ch.Name))
+                        targets.Add(ch.Id);
+                }
+                if (openIdsByGuild.TryGetValue(guild.Id, out var openIds))
+                {
+                    foreach (var id in openIds)
+                        targets.Add(id);
+                }
+
+                foreach (var channelId in targets)
+                {
+                    var channel = guild.GetChannel(channelId);
+                    if (channel == null || channel is ICategoryChannel) continue;
+                    try
+                    {
+                        if (await ApplyStaffOverwritesAsync(channel, guild, channelPerms))
+                            channelsUpdated++;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine($"ticket channel overwrite {channelId}: {ex.Message}");
+                    }
+                }
+            }
+
+            Console.WriteLine($"Staff overwrites synced: {channelsUpdated} channels, {categoriesUpdated} categories.");
         }
 
         internal static Embed BuildPanelEmbed()
@@ -377,6 +457,7 @@ namespace NiceTryBot.Modules
                 if (existingCat != null)
                 {
                     categoryId = existingCat.Id;
+                    await ApplyStaffOverwritesAsync(existingCat, Context.Guild, StaffCategoryPermissions());
                 }
                 else
                 {
@@ -387,31 +468,7 @@ namespace NiceTryBot.Modules
                         new Overwrite(Context.Client.CurrentUser.Id, PermissionTarget.User,
                             new OverwritePermissions(viewChannel: PermValue.Allow, manageChannel: PermValue.Allow))
                     };
-                    if (Context.Guild.GetRole(BotPermissions.OwnerRoleId) != null)
-                    {
-                        catOverwrites.Add(new Overwrite(BotPermissions.OwnerRoleId, PermissionTarget.Role,
-                            new OverwritePermissions(viewChannel: PermValue.Allow)));
-                    }
-                    if (Context.Guild.GetRole(BotPermissions.AdminRoleId) != null)
-                    {
-                        catOverwrites.Add(new Overwrite(BotPermissions.AdminRoleId, PermissionTarget.Role,
-                            new OverwritePermissions(viewChannel: PermValue.Allow)));
-                    }
-                    if (Context.Guild.GetRole(BotPermissions.SupportRoleId) != null)
-                    {
-                        catOverwrites.Add(new Overwrite(BotPermissions.SupportRoleId, PermissionTarget.Role,
-                            new OverwritePermissions(viewChannel: PermValue.Allow)));
-                    }
-                    if (Context.Guild.GetRole(BotPermissions.TrialSupportRoleId) != null)
-                    {
-                        catOverwrites.Add(new Overwrite(BotPermissions.TrialSupportRoleId, PermissionTarget.Role,
-                            new OverwritePermissions(viewChannel: PermValue.Allow)));
-                    }
-                    if (Context.Guild.GetRole(BotPermissions.LimitedStaffRoleId) != null)
-                    {
-                        catOverwrites.Add(new Overwrite(BotPermissions.LimitedStaffRoleId, PermissionTarget.Role,
-                            new OverwritePermissions(viewChannel: PermValue.Allow)));
-                    }
+                    AddStaffRoleOverwrites(catOverwrites, Context.Guild, StaffCategoryPermissions());
 
                     var newCat = await Context.Guild.CreateCategoryChannelAsync(catName, props =>
                     {
@@ -433,31 +490,7 @@ namespace NiceTryBot.Modules
                         new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, manageChannel: PermValue.Allow, manageMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow))
                 };
 
-                if (Context.Guild.GetRole(BotPermissions.OwnerRoleId) != null)
-                {
-                    overwrites.Add(new Overwrite(BotPermissions.OwnerRoleId, PermissionTarget.Role,
-                        new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow, manageMessages: PermValue.Allow)));
-                }
-                if (Context.Guild.GetRole(BotPermissions.AdminRoleId) != null)
-                {
-                    overwrites.Add(new Overwrite(BotPermissions.AdminRoleId, PermissionTarget.Role,
-                        new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow, manageMessages: PermValue.Allow)));
-                }
-                if (Context.Guild.GetRole(BotPermissions.SupportRoleId) != null)
-                {
-                    overwrites.Add(new Overwrite(BotPermissions.SupportRoleId, PermissionTarget.Role,
-                        new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow, manageMessages: PermValue.Allow)));
-                }
-                if (Context.Guild.GetRole(BotPermissions.TrialSupportRoleId) != null)
-                {
-                    overwrites.Add(new Overwrite(BotPermissions.TrialSupportRoleId, PermissionTarget.Role,
-                        new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow, manageMessages: PermValue.Allow)));
-                }
-                if (Context.Guild.GetRole(BotPermissions.LimitedStaffRoleId) != null)
-                {
-                    overwrites.Add(new Overwrite(BotPermissions.LimitedStaffRoleId, PermissionTarget.Role,
-                        new OverwritePermissions(viewChannel: PermValue.Allow, sendMessages: PermValue.Allow, attachFiles: PermValue.Allow, readMessageHistory: PermValue.Allow, manageMessages: PermValue.Allow)));
-                }
+                AddStaffRoleOverwrites(overwrites, Context.Guild, StaffChannelPermissions());
 
                 var created = await Context.Guild.CreateTextChannelAsync(channelName, props =>
                 {
