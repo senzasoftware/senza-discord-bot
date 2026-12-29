@@ -106,6 +106,7 @@ namespace NiceTryBot.Modules
             TimeSpan? life = key.Duration.ToUpperInvariant() switch
             {
                 "DAY" => TimeSpan.FromDays(1),
+                "3DAYS" or "3DAY" => TimeSpan.FromDays(3),
                 "WEEK" => TimeSpan.FromDays(7),
                 "MONTH" => TimeSpan.FromDays(30),
                 "LFT" => null,
