@@ -75,7 +75,8 @@ namespace NiceTryBot.Services
             string assignUsername = "",
             string assignGlobalName = "",
             string assignAvatarUrl = "",
-            string notes = "")
+            string notes = "",
+            bool resellerKey = false)
         {
             var key = new Key
             {
@@ -86,6 +87,7 @@ namespace NiceTryBot.Services
                 CreatedAt = DateTime.UtcNow,
                 CreatedByDiscordId = createdByDiscordId,
                 CreatedByName = createdByName ?? string.Empty,
+                ResellerKey = resellerKey,
                 OwnerId = assignDiscordId,
                 ClaimedByDiscordId = assignDiscordId,
                 ClaimedByUsername = assignUsername ?? string.Empty,
@@ -257,7 +259,10 @@ namespace NiceTryBot.Services
                 error = "Key is banned.";
                 return false;
             }
-            if (key.ClaimedByDiscordId == 0)
+            // Admin/bot-generated keys must be claimed by a Discord account through
+            // the Customer role flow. Reseller-panel keys validate directly: their
+            // buyers don't have to claim the role in the Discord server.
+            if (key.ClaimedByDiscordId == 0 && !key.ResellerKey)
             {
                 RecordIpTelemetry(key, clientIp);
                 _db.UpdateKey(key);

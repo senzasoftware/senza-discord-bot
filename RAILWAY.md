@@ -32,5 +32,6 @@ This bot serves the private Discord-OAuth2 key panel at `/panel` and the verific
 The reseller panel (`senza-reseller-panel`) mints real keys through this bot's partner API:
 
 - `POST /api/partner/generate` with header `X-Reseller-Key: <RESELLER_API_KEY>` and JSON `{ "product": "Emu", "duration": "Day", "quantity": 1, "notes": "", "resellerName": "Blacklisted.wtf" }`
-- The bot validates the shared secret, product/plan, and quantity (1-25), then creates the keys in its own SQLite database with `KeyService.GenerateUniqueCode` / `GenerateKeyWithCode` (`CreatedByName` = reseller name) and returns `{ "ok": true, "keys": ["Senza-Day-1234"] }`.
+- The bot validates the shared secret, product/plan, and quantity (1-25), then creates the keys in its own SQLite database with `KeyService.GenerateUniqueCode` / `GenerateKeyWithCode` (`CreatedByName` = reseller name, `ResellerKey = 1`) and returns `{ "ok": true, "keys": ["Senza-Day-1234"] }`.
+- Reseller keys validate in `/api/verify` without being claimed by a Discord account and without the Customer role. Keys generated from the bot panel or `/generatekey` keep the existing Customer-role/claim requirement (`Key valid, but need customer role.`).
 - Keys are visible immediately in `/panel` and in the reseller's own panel. If `RESELLER_API_KEY` is unset the endpoint answers `503`; wrong/missing header answers `401`; frozen keys answer `503`.

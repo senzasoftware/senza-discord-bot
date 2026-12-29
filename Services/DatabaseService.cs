@@ -62,6 +62,7 @@ namespace NiceTryBot.Services
                 "ALTER TABLE Keys ADD COLUMN ClaimedByAvatarUrl TEXT NOT NULL DEFAULT '';",
                 "ALTER TABLE Keys ADD COLUMN Notes TEXT NOT NULL DEFAULT '';",
                 "ALTER TABLE Keys ADD COLUMN BannedAtUtc TEXT NULL;",
+                "ALTER TABLE Keys ADD COLUMN ResellerKey INTEGER NOT NULL DEFAULT 0;",
                 "ALTER TABLE Keys ADD COLUMN LastVerifiedAtUtc TEXT NULL;",
                 "ALTER TABLE Keys ADD COLUMN LastIp TEXT NOT NULL DEFAULT '';",
                 "ALTER TABLE Keys ADD COLUMN IpHistory TEXT NOT NULL DEFAULT '';"
@@ -325,6 +326,7 @@ namespace NiceTryBot.Services
                                 Duration = GetStr("Duration"),
                                 HWID = GetStr("HWID"),
                                 Banned = GetBool("Banned"),
+                                ResellerKey = GetBool("ResellerKey"),
                                 OwnerId = GetUlong("OwnerId"),
                                 ClaimedByDiscordId = GetUlong("ClaimedByDiscordId"),
                                 CreatedAt = GetDate("CreatedAt") ?? DateTime.UtcNow,

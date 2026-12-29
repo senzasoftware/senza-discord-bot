@@ -922,7 +922,8 @@ namespace NiceTryBot.Services
                             duration,
                             createdByDiscordId: 0,
                             createdByName: resellerName,
-                            notes: notes);
+                            notes: notes,
+                            resellerKey: true);
                         created = candidate;
                     }
                     catch (Exception) when (attempt < 4)
