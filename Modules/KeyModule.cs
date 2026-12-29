@@ -51,6 +51,7 @@ namespace NiceTryBot.Modules
                 .WithCustomId("key_duration_select")
                 .WithPlaceholder("Select duration")
                 .AddOption("1 Day", "Day")
+                .AddOption("3 Days", "3Days")
                 .AddOption("1 Week", "Week")
                 .AddOption("1 Month", "Month")
                 .AddOption("Lifetime (LFT)", "LFT");
