@@ -1626,7 +1626,7 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
       <small style='color:var(--muted)'>Se guardan al instante en SQLite</small>
     </div>
     <div class='gen-grid'>
-      <div><label class='fld'>Producto</label><select id='genProduct'><option value='Rob Run'>Rob Run</option><option value='Spoofer'>Temp Spoofer</option></select></div>
+      <div><label class='fld'>Producto</label><select id='genProduct'><option value='Rob Run'>Rob Run</option><option value='Spoofer'>Temp Spoofer</option><option value='Emu'>Emu</option></select></div>
       <div><label class='fld'>Plan / Duración</label><select id='genDuration'><option value='Day'>1 Day</option><option value='Week'>1 Week</option><option value='Month'>1 Month</option><option value='LFT'>Lifetime (LFT)</option></select></div>
       <div><label class='fld'>Cantidad (1-25)</label><input id='genQty' type='number' min='1' max='25' value='1'></div>
       <div><label class='fld'>Discord ID cliente (opcional)</label><input id='genAssign' placeholder='Ej: 272526440824832000'></div>
@@ -1652,6 +1652,7 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
         <option value=''>Todos los productos</option>
         <option value='Rob Run'>Rob Run</option>
         <option value='Spoofer'>Temp Spoofer</option>
+        <option value='Emu'>Emu</option>
       </select>
       <select id='planFilter' onchange='renderTable()'>
         <option value=''>Todos los planes</option>
@@ -1789,7 +1790,7 @@ async function loadData(){
   document.getElementById('botStatus').textContent = (data.bot.ready ? 'Bot online: ' : 'Bot conectando: ') + (data.bot.botTag || '') + (guildTxt ? ' · ' + guildTxt : '');
 
   syncSelectOptions('genChannel', (data.bot.channels || []).map(c => [c.id, c.name]), 'Solo base de datos');
-  const uniqueProds = [...new Set(['Rob Run', 'Spoofer', ...(data.keys || []).map(k => k.product).filter(Boolean)])];
+  const uniqueProds = [...new Set(['Rob Run', 'Spoofer', 'Emu', ...(data.keys || []).map(k => k.product).filter(Boolean)])];
   syncSelectOptions('productFilter', uniqueProds.map(p => [p, p]), 'Todos los productos');
   const uniquePlans = [...new Set(['Day', 'Week', 'Month', 'LFT', ...(data.keys || []).map(k => k.duration).filter(Boolean)])];
   syncSelectOptions('planFilter', uniquePlans.map(p => [p, p]), 'Todos los planes');

@@ -369,6 +369,7 @@ pre.codebox{
           <div class='pill-group' id='genProductPills'>
             <button type='button' class='pill-opt selected' onclick="pickGenOpt('genProduct','Rob Run',this)">Rob Run</button>
             <button type='button' class='pill-opt' onclick="pickGenOpt('genProduct','Spoofer',this)">Temp Spoofer</button>
+            <button type='button' class='pill-opt' onclick="pickGenOpt('genProduct','Emu',this)">Emu</button>
           </div>
           <input type='hidden' id='genProduct' value='Rob Run'>
         </div>
@@ -564,7 +565,7 @@ pre.codebox{
         <div class='row-form'>
           <input id='simKey' placeholder='Key (ej: Senza-Day-1234)'>
           <input id='simHwid' placeholder='HWID de prueba'>
-          <input id='simProd' placeholder='Producto (opcional: Rob Run / Spoofer)'>
+          <input id='simProd' placeholder='Producto (opcional: Rob Run / Spoofer / Emu)'>
         </div>
         <div style='margin-top:10px;display:flex;gap:8px'>
           <button class='btn-cyan btn-sm' onclick='simulateVerify()'>▶ Probar verificación</button>
@@ -796,7 +797,7 @@ async function loadData(){
     syncSelectOptions('genChannel', (data.bot.channels || []).map(c => [c.id, c.name]), 'Solo base de datos');
     syncSelectOptions('cfgLogChannel', (data.bot.channels || []).map(c => [c.id, c.name]), 'Desactivado / env var');
 
-    const uniqueProds = [...new Set(['Rob Run', 'Spoofer', ...(data.keys || []).map(k => k.product).filter(Boolean)])];
+    const uniqueProds = [...new Set(['Rob Run', 'Spoofer', 'Emu', ...(data.keys || []).map(k => k.product).filter(Boolean)])];
     syncSelectOptions('productFilter', uniqueProds.map(p => [p, p]), 'Todos los productos');
     const uniquePlans = [...new Set(['Day', 'Week', 'Month', 'LFT', ...(data.keys || []).map(k => k.duration).filter(Boolean)])];
     syncSelectOptions('planFilter', uniquePlans.map(p => [p, p]), 'Todos los planes');

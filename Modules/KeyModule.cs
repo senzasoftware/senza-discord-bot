@@ -32,7 +32,8 @@ namespace NiceTryBot.Modules
                 .WithCustomId("key_type_select")
                 .WithPlaceholder("Select product")
                 .AddOption("Rob Run", "Rob Run")
-                .AddOption("Temp Spoofer", "Spoofer");
+                .AddOption("Temp Spoofer", "Spoofer")
+                .AddOption("Emu", "Emu");
 
             await RespondAsync("Choose product: / Elige producto:", components: new ComponentBuilder()
                 .WithSelectMenu(menu).Build(), ephemeral: true);
