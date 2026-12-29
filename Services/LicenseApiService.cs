@@ -273,6 +273,15 @@ namespace NiceTryBot.Services
                     return;
                 }
 
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/keys-freeze")
+                {
+                    var session = GetSession(ctx);
+                    if (session == null) { await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false}"); return; }
+                    if (!HasValidCsrf(ctx, session)) { await WriteJsonAsync(ctx.Response, 403, "{\"ok\":false}"); return; }
+                    await HandlePanelKeysFreezeAsync(ctx, session);
+                    return;
+                }
+
                 if (ctx.Request.HttpMethod == "GET" && path == "/api/panel/export")
                 {
                     var session = GetSession(ctx);
@@ -930,6 +939,49 @@ namespace NiceTryBot.Services
             await WriteJsonAsync(ctx.Response, ok ? 200 : 400, JsonSerializer.Serialize(new { ok, message = msg }));
         }
 
+        private async Task HandlePanelKeysFreezeAsync(HttpListenerContext ctx, PanelSession session)
+        {
+            if (!ctx.Request.ContentType?.StartsWith("application/json", StringComparison.OrdinalIgnoreCase) ?? true)
+            {
+                await WriteJsonAsync(ctx.Response, 415, "{\"ok\":false}");
+                return;
+            }
+
+            using var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
+            var body = await sr.ReadToEndAsync();
+            if (body.Length > 2048) { await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false}"); return; }
+
+            bool frozen;
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (!doc.RootElement.TryGetProperty("frozen", out var fEl) ||
+                    (fEl.ValueKind != JsonValueKind.True && fEl.ValueKind != JsonValueKind.False))
+                {
+                    await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Missing frozen boolean\"}");
+                    return;
+                }
+                frozen = fEl.GetBoolean();
+            }
+            catch (JsonException)
+            {
+                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Invalid JSON\"}");
+                return;
+            }
+
+            _keyService.SetKeysFrozen(frozen);
+            Console.WriteLine($"[PANEL] keys_frozen={frozen} by {(string.IsNullOrWhiteSpace(session.Username) ? "admin" : session.Username)}");
+            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
+            {
+                ok = true,
+                frozen,
+                frozenAtUtc = _keyService.GetKeysFrozenAtUtc(),
+                message = frozen
+                    ? "Todas las keys detenidas. Nadie puede entrar al loader."
+                    : "Keys reactivadas. El acceso al loader vuelve a estar permitido."
+            }));
+        }
+
         private async Task HandleVerifyAsync(HttpListenerContext ctx)
         {
             using var reader = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding);
@@ -1035,6 +1087,8 @@ namespace NiceTryBot.Services
             var keys = _keyService.GetAllKeys();
             var allTickets = _db.GetAllTickets();
             var allVouches = _db.GetAllVouches();
+            var keysFrozen = _keyService.AreKeysFrozen();
+            var keysFrozenAtUtc = _keyService.GetKeysFrozenAtUtc();
 
             var ticketsByUser = allTickets.GroupBy(t => t.UserId).ToDictionary(g => g.Key, g => g.ToList());
             var vouchesByUser = allVouches.GroupBy(v => v.UserId).ToDictionary(g => g.Key, g => g.ToList());
@@ -1208,6 +1262,12 @@ namespace NiceTryBot.Services
             var payload = new
             {
                 ok = true,
+                freeze = new
+                {
+                    frozen = keysFrozen,
+                    frozenAtUtc = keysFrozenAtUtc,
+                    message = keysFrozen ? KeyService.KeysFrozenError : ""
+                },
                 me = new
                 {
                     discordId = session.DiscordId.ToString(CultureInfo.InvariantCulture),
@@ -1537,6 +1597,15 @@ button:hover,.btn:hover{filter:brightness(1.1)}
 .btn-warn{background:#b45309}
 .btn-green{background:#15803d}
 .btn-sm{padding:6px 9px;font-size:12px;border-radius:7px}
+button:disabled{opacity:.4;cursor:not-allowed;filter:none}
+.freeze-card{display:flex;flex-wrap:wrap;gap:14px;justify-content:space-between;align-items:center;background:var(--card);border:1px solid #166534;border-radius:16px;padding:16px 18px;margin-bottom:18px}
+.freeze-card.frozen{border-color:#dc2626;background:#1d1014}
+.freeze-title{display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px;flex-wrap:wrap}
+.freeze-pill{display:inline-flex;align-items:center;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:800;letter-spacing:.03em}
+.freeze-pill.live{background:#123322;color:#86efac}
+.freeze-pill.stop{background:#3b1218;color:#fca5a5}
+.freeze-hint{color:var(--muted);font-size:12px;margin-top:6px;max-width:760px}
+.freeze-actions{display:flex;gap:10px;flex-wrap:wrap}
 .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-bottom:18px}
 .stat{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 16px;cursor:pointer;transition:.15s}
 .stat:hover{border-color:var(--accent2)}
@@ -1603,6 +1672,17 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
       <button class='btn-ghost' onclick='logout()'>Cerrar sesión</button>
     </div>
   </header>
+
+  <section class='freeze-card' id='freezeCard'>
+    <div>
+      <div class='freeze-title'><span id='freezePill' class='freeze-pill live'>KEYS ACTIVAS</span><span id='freezeTitle'>Acceso de keys al loader</span></div>
+      <div id='freezeHint' class='freeze-hint'>Cargando estado...</div>
+    </div>
+    <div class='freeze-actions'>
+      <button class='btn-danger' id='stopAllKeysBtn' onclick='setKeysFrozen(true)'>Stop all keys</button>
+      <button class='btn-green' id='continueAllKeysBtn' onclick='setKeysFrozen(false)'>Continuar las keys</button>
+    </div>
+  </section>
 
   <section class='stats' id='statsGrid'></section>
 
@@ -1696,7 +1776,7 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
 
 <script>
 const csrf = document.querySelector('meta[name=csrf-token]').content;
-let stateData = { keys: [], stats: {}, me: {}, bot: {} };
+let stateData = { keys: [], stats: {}, me: {}, bot: {}, freeze: { frozen: false } };
 let quickStatus = '';
 let onlineOnly = false;
 let activeModalCode = null;
@@ -1795,12 +1875,42 @@ async function loadData(){
   const uniquePlans = [...new Set(['Day', 'Week', 'Month', 'LFT', ...(data.keys || []).map(k => k.duration).filter(Boolean)])];
   syncSelectOptions('planFilter', uniquePlans.map(p => [p, p]), 'Todos los planes');
 
+  renderFreeze();
   renderStats();
   renderTable();
   if(activeModalCode){
     const found = stateData.keys.find(k => k.code === activeModalCode);
     if(found) openModal(activeModalCode); else closeModal();
   }
+}
+
+function renderFreeze(){
+  const f = stateData.freeze || {};
+  const frozen = !!f.frozen;
+  const card = document.getElementById('freezeCard');
+  const pill = document.getElementById('freezePill');
+  card.className = 'freeze-card' + (frozen ? ' frozen' : '');
+  pill.className = 'freeze-pill ' + (frozen ? 'stop' : 'live');
+  pill.textContent = frozen ? 'STOP ALL KEYS ACTIVO' : 'KEYS ACTIVAS';
+  document.getElementById('freezeTitle').textContent = frozen ? 'Acceso al loader bloqueado para todas las keys' : 'Acceso al loader permitido';
+  document.getElementById('freezeHint').textContent = frozen
+    ? 'Verify y heartbeat responden 403. Ninguna key puede entrar al loader' + (f.frozenAtUtc ? ' desde ' + fmtDate(f.frozenAtUtc) : '') + '. Pulsa Continuar las keys al terminar la actualizaci\u00f3n.'
+    : 'Pulsa Stop all keys antes de subir una actualizaci\u00f3n. Las bans, HWIDs y tiempos de cada key se conservan.';
+  document.getElementById('stopAllKeysBtn').disabled = frozen;
+  document.getElementById('continueAllKeysBtn').disabled = !frozen;
+}
+
+async function setKeysFrozen(frozen){
+  const question = frozen
+    ? '\u00bfDetener TODAS las keys? Ning\u00fan loader podr\u00e1 entrar hasta que pulses Continuar las keys.'
+    : '\u00bfReactivar el acceso de todas las keys al loader?';
+  if(!confirm(question)) return;
+  const btn = document.getElementById(frozen ? 'stopAllKeysBtn' : 'continueAllKeysBtn');
+  btn.disabled = true;
+  const res = await apiPost('/api/panel/keys-freeze', { frozen });
+  if(!res){ await loadData(); return; }
+  toast(res.message || (res.ok ? 'Hecho' : 'Error'));
+  await loadData();
 }
 
 function syncSelectOptions(id, pairs, emptyLabel){

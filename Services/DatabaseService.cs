@@ -83,6 +83,13 @@ namespace NiceTryBot.Services
                     UploadedAtUtc TEXT NOT NULL
                 );");
 
+            _context.Database.ExecuteSqlRaw(@"
+                CREATE TABLE IF NOT EXISTS Settings (
+                    Name TEXT PRIMARY KEY,
+                    Value TEXT NOT NULL DEFAULT '',
+                    UpdatedAtUtc TEXT NOT NULL
+                );");
+
             foreach (var sql in alterStatements)
             {
                 try { _context.Database.ExecuteSqlRaw(sql); } catch { }
@@ -501,6 +508,48 @@ namespace NiceTryBot.Services
                 }
             }
             return result;
+        }
+
+        public string? GetSetting(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT Value FROM Settings WHERE Name = @name;";
+                var p = cmd.CreateParameter();
+                p.ParameterName = "@name";
+                p.Value = name.Trim();
+                cmd.Parameters.Add(p);
+                var value = cmd.ExecuteScalar();
+                return value == null || value == DBNull.Value ? null : Convert.ToString(value);
+            }
+        }
+
+        public void SetSetting(string name, string? value)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return;
+            lock (_dbLock)
+            {
+                var conn = _context.Database.GetDbConnection();
+                if (conn.State != System.Data.ConnectionState.Open) conn.Open();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "INSERT INTO Settings (Name, Value, UpdatedAtUtc) VALUES (@name, @value, @at) " +
+                                  "ON CONFLICT(Name) DO UPDATE SET Value = excluded.Value, UpdatedAtUtc = excluded.UpdatedAtUtc;";
+                void AddParam(string paramName, object val)
+                {
+                    var p = cmd.CreateParameter();
+                    p.ParameterName = paramName;
+                    p.Value = val;
+                    cmd.Parameters.Add(p);
+                }
+                AddParam("@name", name.Trim());
+                AddParam("@value", value ?? string.Empty);
+                AddParam("@at", DateTime.UtcNow.ToString("O"));
+                cmd.ExecuteNonQuery();
+            }
         }
 
         public byte[] ExportDatabaseSnapshotBytes()

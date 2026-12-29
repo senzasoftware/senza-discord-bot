@@ -9,11 +9,27 @@ namespace NiceTryBot.Services
 {
     public class KeyService
     {
+        private const string KeysFrozenSetting = "keys_frozen";
+        private const string KeysFrozenAtSetting = "keys_frozen_at_utc";
+        public const string KeysFrozenError = "Keys are temporarily stopped for an update. Try again soon.";
+
         private readonly DatabaseService _db;
 
         public KeyService(DatabaseService db)
         {
             _db = db;
+        }
+
+        public bool AreKeysFrozen()
+            => string.Equals(_db.GetSetting(KeysFrozenSetting), "1", StringComparison.Ordinal);
+
+        public string? GetKeysFrozenAtUtc()
+            => _db.GetSetting(KeysFrozenAtSetting);
+
+        public void SetKeysFrozen(bool frozen)
+        {
+            _db.SetSetting(KeysFrozenSetting, frozen ? "1" : "0");
+            _db.SetSetting(KeysFrozenAtSetting, frozen ? DateTime.UtcNow.ToString("O") : string.Empty);
         }
 
         public static TimeSpan? GetDurationLife(string duration)
@@ -211,6 +227,11 @@ namespace NiceTryBot.Services
         {
             error = string.Empty;
             outKey = null;
+            if (AreKeysFrozen())
+            {
+                error = KeysFrozenError;
+                return false;
+            }
             if (!string.IsNullOrWhiteSpace(clientIp) && _db.IsIpBanned(clientIp))
             {
                 error = "Access denied (IP banned).";
@@ -285,6 +306,11 @@ namespace NiceTryBot.Services
         public bool RecordHeartbeat(string code, string hwid, string? clientIp, out string error)
         {
             error = string.Empty;
+            if (AreKeysFrozen())
+            {
+                error = KeysFrozenError;
+                return false;
+            }
             if (!string.IsNullOrWhiteSpace(clientIp) && _db.IsIpBanned(clientIp))
             {
                 error = "Access denied (IP banned).";
