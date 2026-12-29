@@ -1051,6 +1051,14 @@ namespace NiceTryBot.Services
                     msg = ok ? "Notas guardadas." : "Key no encontrada.";
                     break;
                 }
+                case "reseller_on":
+                    ok = _keyService.SetResellerKey(key, true);
+                    msg = ok ? "Key marcada como reseller: valida sin rol Customer." : "Key no encontrada.";
+                    break;
+                case "reseller_off":
+                    ok = _keyService.SetResellerKey(key, false);
+                    msg = ok ? "Bypass quitado: vuelve a exigir rol Customer." : "Key no encontrada.";
+                    break;
                 case "ban_ip":
                 {
                     var targetKey = _keyService.GetKeyInfo(key);
@@ -1407,6 +1415,7 @@ namespace NiceTryBot.Services
                     duration = k.Duration,
                     hwid = k.HWID ?? "",
                     banned = k.Banned,
+                    resellerKey = k.ResellerKey,
                     bannedAtUtc = k.BannedAtUtc?.ToString("O"),
                     ownerId = k.OwnerId.ToString(CultureInfo.InvariantCulture),
                     claimedByDiscordId = k.ClaimedByDiscordId.ToString(CultureInfo.InvariantCulture),
@@ -2341,6 +2350,7 @@ function openModal(code){
           <span>Última IP</span><span>${k.lastIp ? `<code style='cursor:pointer' onclick="copyText('${esc(k.lastIp)}')">${esc(k.lastIp)}</code>${k.ipBanned ? ` <span class='badge st-banned'>Baneada</span>` : ''}` : 'Sin IP registrada'}</span>
           <span>Historial IPs</span><span style='font-size:11px;word-break:break-all'>${esc(k.ipHistory || '—')}</span>
           <span>Baneada</span><span>${k.banned ? 'Sí (' + fmtDate(k.bannedAtUtc) + ')' : 'No'}</span>
+          <span>Sin rol Customer</span><span>${k.resellerKey ? 'Sí (reseller)' : 'No'}</span>
         </div>
         <div class='row-form'>
           <input id='mDays' type='number' placeholder='Días (+/-)' value='0'>
@@ -2358,6 +2368,7 @@ function openModal(code){
         <div style='margin-top:12px;display:flex;flex-wrap:wrap;gap:6px'>
           <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','reset')">Reset HWID</button>
           <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','reset_activation')">Reiniciar activación</button>
+          <button class='btn-ghost btn-sm' onclick="doAction('${esc(k.code)}','${k.resellerKey ? 'reseller_off' : 'reseller_on'}')">${k.resellerKey ? 'Quitar bypass Customer' : 'Permitir sin rol Customer'}</button>
           ${k.banned ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban')">Desbanear</button>` : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban')">Banear Key</button>`}
           ${k.lastIp ? (k.ipBanned ? `<button class='btn-green btn-sm' onclick="doAction('${esc(k.code)}','unban_ip',{ip:'${esc(k.lastIp)}'})">Desbanear IP</button>` : `<button class='btn-warn btn-sm' onclick="doAction('${esc(k.code)}','ban_ip',{ip:'${esc(k.lastIp)}'})">Banear IP</button>`) : ''}
           ${du ? `<button class='btn-danger btn-sm' onclick="confirmDiscordBan('${esc(k.code)}','${esc(du.username || du.id)}')">Banear en Discord</button>` : ''}

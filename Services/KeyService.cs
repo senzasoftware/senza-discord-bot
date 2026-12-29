@@ -164,6 +164,17 @@ namespace NiceTryBot.Services
             return true;
         }
 
+        // Admin panel toggle for keys minted before the reseller flag existed, or to
+        // revoke the bypass on a specific key without regenerating it.
+        public bool SetResellerKey(string code, bool resellerKey)
+        {
+            var key = _db.GetKey(code.Trim());
+            if (key == null) return false;
+            key.ResellerKey = resellerKey;
+            _db.UpdateKey(key);
+            return true;
+        }
+
         public bool UpdateNotes(string code, string notes)
         {
             var key = _db.GetKey(code.Trim());
