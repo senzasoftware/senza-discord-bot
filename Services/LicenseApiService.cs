@@ -264,6 +264,12 @@ namespace NiceTryBot.Services
                     return;
                 }
 
+                if (ctx.Request.HttpMethod == "POST" && path == "/api/partner/generate")
+                {
+                    await HandlePartnerGenerateAsync(ctx);
+                    return;
+                }
+
                 if (ctx.Request.HttpMethod == "POST" && path == "/api/panel/action")
                 {
                     var session = GetSession(ctx);
@@ -761,6 +767,187 @@ namespace NiceTryBot.Services
             }
 
             await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new { ok = true, keys = createdCodes }));
+        }
+
+        private static string? GetPartnerApiKey()
+        {
+            var raw = Environment.GetEnvironmentVariable("RESELLER_API_KEY");
+            return string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
+        }
+
+        private static bool IsValidPartnerApiKey(string? provided)
+        {
+            var expected = GetPartnerApiKey();
+            if (string.IsNullOrEmpty(expected) || string.IsNullOrEmpty(provided)) return false;
+            var expectedHash = SHA256.HashData(Encoding.UTF8.GetBytes(expected));
+            var providedHash = SHA256.HashData(Encoding.UTF8.GetBytes(provided));
+            return CryptographicOperations.FixedTimeEquals(expectedHash, providedHash);
+        }
+
+        private static string? NormalizePartnerProduct(string raw)
+        {
+            return raw.Trim().ToLowerInvariant() switch
+            {
+                "emu" => "Emu",
+                "rob run" or "robrun" => "Rob Run",
+                "spoofer" or "temp spoofer" => "Spoofer",
+                _ => null
+            };
+        }
+
+        private static string? NormalizePartnerDuration(string raw)
+        {
+            return raw.Trim().ToLowerInvariant() switch
+            {
+                "day" or "1day" or "1 day" => "Day",
+                "3days" or "3day" or "3 days" or "3 day" => "3Days",
+                "week" or "1week" or "1 week" => "Week",
+                "month" or "1month" or "1 month" => "Month",
+                "lft" or "lifetime" => "LFT",
+                _ => null
+            };
+        }
+
+        private async Task HandlePartnerGenerateAsync(HttpListenerContext ctx)
+        {
+            if (string.IsNullOrEmpty(GetPartnerApiKey()))
+            {
+                await WriteJsonAsync(ctx.Response, 503, "{\"ok\":false,\"error\":\"Integración de resellers no configurada (falta RESELLER_API_KEY).\"}");
+                return;
+            }
+
+            var provided = ctx.Request.Headers["X-Reseller-Key"]?.Trim();
+            if (!IsValidPartnerApiKey(provided))
+            {
+                await WriteJsonAsync(ctx.Response, 401, "{\"ok\":false,\"error\":\"No autorizado.\"}");
+                return;
+            }
+
+            if (_keyService.AreKeysFrozen())
+            {
+                await WriteJsonAsync(ctx.Response, 503, "{\"ok\":false,\"error\":\"Las keys están congeladas temporalmente. Intenta de nuevo más tarde.\"}");
+                return;
+            }
+
+            var contentType = ctx.Request.ContentType ?? string.Empty;
+            if (!contentType.StartsWith("application/json", StringComparison.OrdinalIgnoreCase))
+            {
+                await WriteJsonAsync(ctx.Response, 415, "{\"ok\":false,\"error\":\"Content-Type debe ser application/json.\"}");
+                return;
+            }
+
+            string body;
+            using (var sr = new StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding ?? Encoding.UTF8))
+            {
+                body = await sr.ReadToEndAsync();
+            }
+            if (body.Length > 8192)
+            {
+                await WriteJsonAsync(ctx.Response, 413, "{\"ok\":false,\"error\":\"Solicitud demasiado grande.\"}");
+                return;
+            }
+
+            string productRaw = "", durationRaw = "", notes = "", resellerName = "";
+            int quantity = 1;
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                var root = doc.RootElement;
+                if (root.ValueKind != JsonValueKind.Object)
+                {
+                    await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"JSON inválido.\"}");
+                    return;
+                }
+                productRaw = root.TryGetProperty("product", out var pEl) && pEl.ValueKind == JsonValueKind.String ? (pEl.GetString() ?? "") : "";
+                durationRaw = root.TryGetProperty("duration", out var dEl) && dEl.ValueKind == JsonValueKind.String ? (dEl.GetString() ?? "") : "";
+                notes = root.TryGetProperty("notes", out var nEl) && nEl.ValueKind == JsonValueKind.String ? (nEl.GetString() ?? "") : "";
+                if (root.TryGetProperty("resellerName", out var rEl) && rEl.ValueKind == JsonValueKind.String)
+                    resellerName = rEl.GetString() ?? "";
+                else if (root.TryGetProperty("reseller", out var r2El) && r2El.ValueKind == JsonValueKind.String)
+                    resellerName = r2El.GetString() ?? "";
+
+                if (root.TryGetProperty("quantity", out var qEl))
+                {
+                    if (qEl.ValueKind == JsonValueKind.Number && qEl.TryGetInt32(out var qv)) quantity = qv;
+                    else if (qEl.ValueKind == JsonValueKind.String && int.TryParse(qEl.GetString(), out var qs)) quantity = qs;
+                    else quantity = 0;
+                }
+            }
+            catch (JsonException)
+            {
+                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"JSON inválido.\"}");
+                return;
+            }
+
+            var product = NormalizePartnerProduct(productRaw);
+            var duration = NormalizePartnerDuration(durationRaw);
+            if (product == null || duration == null)
+            {
+                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Producto o plan inválido.\"}");
+                return;
+            }
+
+            var allowedDurations = product == "Emu"
+                ? new[] { "Day", "3Days", "Week", "Month", "LFT" }
+                : new[] { "Day", "Week", "Month", "LFT" };
+            if (!allowedDurations.Contains(duration))
+            {
+                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"Plan no disponible para ese producto.\"}");
+                return;
+            }
+            if (quantity < 1 || quantity > 25)
+            {
+                await WriteJsonAsync(ctx.Response, 400, "{\"ok\":false,\"error\":\"La cantidad debe ser entre 1 y 25.\"}");
+                return;
+            }
+
+            notes = notes.Trim();
+            if (notes.Length > 300) notes = notes.Substring(0, 300);
+            resellerName = resellerName.Trim();
+            if (resellerName.Length == 0) resellerName = "Reseller";
+            if (resellerName.Length > 80) resellerName = resellerName.Substring(0, 80);
+
+            var createdCodes = new List<string>(quantity);
+            for (int i = 0; i < quantity; i++)
+            {
+                string? created = null;
+                for (int attempt = 0; attempt < 5 && created == null; attempt++)
+                {
+                    var candidate = _keyService.GenerateUniqueCode(product, duration);
+                    try
+                    {
+                        _keyService.GenerateKeyWithCode(
+                            candidate,
+                            product,
+                            duration,
+                            createdByDiscordId: 0,
+                            createdByName: resellerName,
+                            notes: notes);
+                        created = candidate;
+                    }
+                    catch (Exception) when (attempt < 4)
+                    {
+                        // Colisión de código con otra generación concurrente: se reintenta.
+                    }
+                }
+                if (created == null)
+                {
+                    await WriteJsonAsync(ctx.Response, 500, JsonSerializer.Serialize(new
+                    {
+                        ok = false,
+                        error = "No se pudo guardar la key en la base del bot.",
+                        keys = createdCodes
+                    }));
+                    return;
+                }
+                createdCodes.Add(created);
+            }
+
+            await WriteJsonAsync(ctx.Response, 200, JsonSerializer.Serialize(new
+            {
+                ok = true,
+                keys = createdCodes
+            }));
         }
 
         private async Task HandlePanelActionAsync(HttpListenerContext ctx)
@@ -1707,7 +1894,7 @@ code{background:#1b1b2c;padding:3px 7px;border-radius:6px;font-family:Consolas,m
     </div>
     <div class='gen-grid'>
       <div><label class='fld'>Producto</label><select id='genProduct'><option value='Rob Run'>Rob Run</option><option value='Spoofer'>Temp Spoofer</option><option value='Emu'>Emu</option></select></div>
-      <div><label class='fld'>Plan / Duración</label><select id='genDuration'><option value='Day'>1 Day</option><option value='Week'>1 Week</option><option value='Month'>1 Month</option><option value='LFT'>Lifetime (LFT)</option></select></div>
+      <div><label class='fld'>Plan / Duración</label><select id='genDuration'><option value='Day'>1 Day</option><option value='3Days'>3 Days</option><option value='Week'>1 Week</option><option value='Month'>1 Month</option><option value='LFT'>Lifetime (LFT)</option></select></div>
       <div><label class='fld'>Cantidad (1-25)</label><input id='genQty' type='number' min='1' max='25' value='1'></div>
       <div><label class='fld'>Discord ID cliente (opcional)</label><input id='genAssign' placeholder='Ej: 272526440824832000'></div>
       <div><label class='fld'>Enviar a canal Discord (opcional)</label><select id='genChannel'><option value=''>Solo base de datos</option></select></div>
@@ -1872,7 +2059,7 @@ async function loadData(){
   syncSelectOptions('genChannel', (data.bot.channels || []).map(c => [c.id, c.name]), 'Solo base de datos');
   const uniqueProds = [...new Set(['Rob Run', 'Spoofer', 'Emu', ...(data.keys || []).map(k => k.product).filter(Boolean)])];
   syncSelectOptions('productFilter', uniqueProds.map(p => [p, p]), 'Todos los productos');
-  const uniquePlans = [...new Set(['Day', 'Week', 'Month', 'LFT', ...(data.keys || []).map(k => k.duration).filter(Boolean)])];
+  const uniquePlans = [...new Set(['Day', '3Days', 'Week', 'Month', 'LFT', ...(data.keys || []).map(k => k.duration).filter(Boolean)])];
   syncSelectOptions('planFilter', uniquePlans.map(p => [p, p]), 'Todos los planes');
 
   renderFreeze();
